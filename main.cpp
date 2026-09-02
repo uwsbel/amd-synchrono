@@ -88,6 +88,12 @@ double settle_time = 1.0;
 double motion_log_rate = 0.0;
 // Sim-time period of the rank-local performance probe (0 disables it).
 double perf_log_period = 0.0;
+
+// Per-phase profiling of the SCM GPU ray cast, exported by Chrono_vehicle when it is built with the
+// SCM GPU backend. Weak, so a build without that backend links and simply skips the block.
+extern "C" void scm_raycast_prof_read(double* out, int n) __attribute__((weak));
+// Steps counted into the accumulators above since the last perf line, to turn them into a mean.
+int perf_scm_rc_steps = 0;
 // Pose-capture rate for --record_dir. 60 Hz because the output is meant to be re-rendered
 // as animation; anything below the target frame rate has to be interpolated, and rocks
 // tipping out of a bed do not interpolate well.
@@ -1874,6 +1880,7 @@ int main(int argc, char* argv[]) {
         }
 
         perf_accum.AddSystemStep(system);
+        ++perf_scm_rc_steps;
 
         if (rank == 0 && step_number % 1000 == 0 && step_number > 0)
             SynLog() << "time=" << time << "  wall/sim=" << WallSeconds() / time << "\n";
@@ -1915,6 +1922,29 @@ int main(int argc, char* argv[]) {
                      << " deformed=" << terrain->GetNumDeformedNodes() << " domains=" << terrain->GetNumActiveDomains()
                      << " rc_ms=" << terrain->GetTimerRayCasting()
                      << " ad_ms=" << terrain->GetTimerActiveDomains() << "\n";
+                // The rest of SCM's own timers for the same (last) step. rc_ms above is only one of
+                // them, and on this site it is not the largest -- without these the section
+                // breakdown attributes all of it to `radv`/`badv` and says nothing about which part
+                // of SCM to attack.
+                perf << "       scmt  rt_ms=" << terrain->GetTimerRayTesting()
+                     << " cp_ms=" << terrain->GetTimerContactPatches()
+                     << " cf_ms=" << terrain->GetTimerContactForces()
+                     << " bd_ms=" << terrain->GetTimerBulldozing()
+                     << " vis_ms=" << terrain->GetTimerVisUpdate() << "\n";
+                // Per-phase split of the GPU ray cast, when that backend is built and running.
+                // Only "kern" is work a hardware ray-tracing backend (Vulkan RT / OptiX) would
+                // replace; "qbld" is the serial walk over active-domain nodes and the copies are
+                // PCIe, both of which stay whatever does the traversal.
+                if (scm_raycast_prof_read) {
+                    double rcp[8] = {};
+                    scm_raycast_prof_read(rcp, 8);
+                    const double inv = 1.0 / std::max(1, perf_scm_rc_steps);
+                    perf << "       scmrc qbld=" << (rcp[3] * inv) << " pack=" << (rcp[4] * inv)
+                         << " kern=" << (rcp[5] * inv) << " read=" << (rcp[6] * inv)
+                         << " absorb=" << (rcp[7] * inv) << " (mean ms/step over " << perf_scm_rc_steps
+                         << " steps)\n";
+                    perf_scm_rc_steps = 0;
+                }
             }
             perf << "       chtim step=" << (perf_accum.sys_step * n) << " coll=" << (perf_accum.sys_coll * n)
                  << " [broad=" << (perf_accum.sys_broad * n) << " narrow=" << (perf_accum.sys_narrow * n)
