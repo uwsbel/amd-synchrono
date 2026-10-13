@@ -213,3 +213,26 @@ kill -TERM -$!
 The sim reports duplicates on the first offending step. If you see `N publishers on ...
 -- expected 1`, stop and clear strays; results until then are not trustworthy. DESIGN.md
 describes what duplication looks like when you don't catch it.
+
+### Stationary arm practice scene
+
+```bash
+./build/demo_SYN_construction --arm_test --vsg 0 -e 120
+```
+
+This single-process scene has a fixed arm on a pedestal, two pickable rocks at
+(0, +/-1.8 m), and a parked trailer bed behind the arm. No rover is created.
+The flat ground makes the two pickup locations symmetric about the arm base.
+The test uses lunar gravity (1.62 m/s²) and the same SCM soil parameters as the
+rover simulation, shared in `src/LunarSoil.h`, with contact forces and bulldozing
+active. This models soil yielding rather than brittle ground fracture.
+The jaws are orange, trailer blue, and the two rocks red and green.
+The trailer is a fixed practice prop with a collision-enabled floor and walls;
+it does not drive or dump. Omit `--vsg 0` for headless operation.
+
+With ROS enabled, `/robot_1/arm_base_pose`, `/robot_1/targetPos`,
+`/robot_1/place_target`, and `/robot_1/arm_status` are published. Send the usual
+12-element `/robot_1/arm_cmd` containing sequence, rock index, rock x/y,
+four grab angles, and four place angles from the Python IK solver. By default the scene starts after two simulated seconds, picks each rock, and
+places them in separate spots in the trailer. No ROS nodes are required.
+Add `--arm_test_manual` to wait for ROS commands instead.

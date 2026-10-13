@@ -12,7 +12,6 @@
 #include "chrono/physics/ChBody.h"
 #include "chrono/physics/ChBodyAuxRef.h"
 #include "chrono/physics/ChLinkLock.h"
-#include "chrono/physics/ChLinkMotorLinearPosition.h"
 #include "chrono/physics/ChLinkMotorRotationAngle.h"
 #include "chrono/physics/ChSystem.h"
 
@@ -83,20 +82,11 @@ class LrvArm {
     ArmActuatorSnapshot GetActuatorSnapshot() const;
     std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> GetBodies() const;
 
-    // The rock the arm is currently positioning onto / holding, if any. While
-    // non-null the arm owns this rock's fixed/collision state (it is frozen so
-    // the approach cannot knock it), so the rig must not re-toggle its collision.
+    // Privileged target currently being approached or carried by bucket contact.
+    // It remains dynamic and collidable throughout the pick-and-place operation.
     std::shared_ptr<chrono::ChBodyAuxRef> GetActiveRock() const;
 
-    // Hand that ownership back once the caller has finished with the rock.
-    //
-    // Without this the arm keeps a reference to the LAST rock it handled, and the next
-    // StartPickPlace begins with RemoveRockLock() -- which unfixes whatever m_target_rock
-    // still points at. For the rover that is harmless (its rocks are dynamic anyway), but
-    // the builder re-FIXES each rock as it lays it into the wall, and starting the next
-    // slot would quietly undo that. Twenty-three of a twenty-four stone course would end
-    // up as free bodies. Call this after taking over the rock's state; it is a no-op
-    // while a rock is still welded to the gripper.
+    // Clear the target reference after the caller has placed or otherwise handled it.
     void ForgetTargetRock();
 
   private:
@@ -105,7 +95,7 @@ class LrvArm {
     // in LrvArm.cpp. Phase is internal only -- the state reported over ROS is the separate
     // coarse m_status.state (0 idle / 1 busy / 2 done / 3 failed) -- so adding a value here
     // cannot shift anything a controller compares against.
-    enum class Phase { IDLE, APPROACH, CLOSING, LIFTING, PLACING, OPENING, RELEASING, RETRACTING, STOWING, DONE, FAILED };
+    enum class Phase { IDLE, APPROACH, SCOOPING, LIFTING, PLACING, OPENING, RELEASING, RETRACTING, STOWING, DONE, FAILED };
 
     void CommandJointAngles(const std::array<double, 4>& theta);
     void CommandFingerPosition(double close_pos);
@@ -116,9 +106,8 @@ class LrvArm {
     static double MotorAngleForJoint(int joint, double theta);
     static double MotorRateForJoint(int joint, double theta_rate);
     void OpenGripper();
-    bool TryLockRock();
-    void RemoveRockLock();
     chrono::ChVector3d GripperCenter() const;
+    double ToolSpeed() const;
     void FinishDone();
     void FinishFailed(int error_code);
 
@@ -143,8 +132,8 @@ class LrvArm {
     std::shared_ptr<chrono::ChLinkMotorRotationAngle> m_motor_shoulder_biceps;
     std::shared_ptr<chrono::ChLinkMotorRotationAngle> m_motor_biceps_elbow;
     std::shared_ptr<chrono::ChLinkMotorRotationAngle> m_motor_elbow_effector;
-    std::shared_ptr<chrono::ChLinkMotorLinearPosition> m_motor_finger_1;
-    std::shared_ptr<chrono::ChLinkMotorLinearPosition> m_motor_finger_2;
+    std::shared_ptr<chrono::ChLinkMotorRotationAngle> m_motor_finger_1;
+    std::shared_ptr<chrono::ChLinkMotorRotationAngle> m_motor_finger_2;
 
     // Joint commands are SLEWED, never stepped -- see AdvanceJointCommands.
     // Index order matches the theta[] convention used throughout: base, shoulder,
@@ -157,17 +146,16 @@ class LrvArm {
     std::array<double, 4> m_applied_rate = {0.0, 0.0, 0.0, 0.0};
     double m_last_cmd_time = -1.0;
 
-    // Fingers get the same treatment. The motors are built at +/-0.15 m, so that is
-    // where the applied value starts.
+    // The public closure command remains 0=open .. 0.145=closed. Internally it is
+    // converted to opposing hinge angles for the two bucket jaws.
     std::array<std::shared_ptr<chrono::ChFunctionSetpoint>, 2> m_finger_fn;
-    double m_grip_close_pos = 0.0;  // closure the pads held the rock at, for the release back-off
-    double m_cmd_close_pos = 0.15;
-    double m_applied_close_pos = 0.15;
+    double m_grip_close_pos = 0.0;
+    double m_cmd_close_pos = 0.0;
+    double m_applied_close_pos = 0.0;
 
     Phase m_phase = Phase::IDLE;
     ArmStatusSnapshot m_status;
     std::shared_ptr<chrono::ChBodyAuxRef> m_target_rock;
-    std::shared_ptr<chrono::ChLinkLockLock> m_rock_lock;
     chrono::ChVector3d m_grab_target_world;
     chrono::ChVector3d m_place_target_world;
     std::array<double, 4> m_grab_theta = {0.0, 0.0, 0.0, 0.0};
@@ -177,8 +165,8 @@ class LrvArm {
     double m_next_tick = 0.0;
     double m_close_pos = 0.0;
     double m_lift_angle = 0.0;
+    double m_contact_since = -1.0;
     bool m_bent_arm = false;
-    bool m_contact_seen = false;
 };
 
 }  // namespace amd_uw

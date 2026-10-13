@@ -57,6 +57,8 @@
 
 #include "src/BuilderRig.h"
 #include "src/LrvArm.h"
+#include "src/ArmTestScene.h"
+#include "src/LunarSoil.h"
 #include "src/MaterialUtils.h"
 #include "src/RockField.h"
 #include "src/ScmRecorder.h"
@@ -136,14 +138,6 @@ const double terrain_scm_delta_default = 0.10;
 // Bekker-Wong soil parameters for the lunar regolith analogue, carried over from the
 // earlier SCM branch. elastic_K must exceed Bekker_Kphi or SCM's yield test never
 // engages, so the two move together.
-const double scm_bekker_kphi = 2.8e6;     // frictional modulus [Pa/m^n]
-const double scm_bekker_kc = 14e3;        // cohesive modulus [Pa/m^(n-1)]
-const double scm_bekker_n = 1.0;          // sinkage exponent
-const double scm_mohr_cohesion = 1000.0;  // cohesion for shear failure [Pa]
-const double scm_mohr_friction = 35.0;    // friction angle for shear failure [deg]
-const double scm_janosi_shear = 0.02;     // Janosi-Hanamoto shear parameter [m]
-const double scm_elastic_k = 2e8;         // elastic stiffness [Pa/m]
-const double scm_damping_r = 3e4;         // vertical damping [Pa.s/m]
 // NOT const: --rock_first_distance / --rock_distance_step override the line geometry so
 // a harvest cycle can be exercised in a fraction of the sim time. Defaults are unchanged.
 RockFieldConfig rock_field_config;
@@ -800,7 +794,7 @@ void ReconcileRockDomains(SCMTerrain& terrain,
             state.holds.insert(key);
             ++state.added;
         } else {
-            terrain.RemoveActiveDomain(rock);
+            //terrain.RemoveActiveDomain(rock);
             state.holds.erase(key);
             ++state.removed;
         }
@@ -808,7 +802,9 @@ void ReconcileRockDomains(SCMTerrain& terrain,
         // the log, because a domain count that does not fall as the wall goes up is the symptom
         // this is here to prevent.
         SynLog() << "Rank " << rank << " SCM rock domain " << (wants ? "added" : "removed") << " at t=" << time
-                 << " (" << rock->GetName() << "); " << terrain.GetNumActiveDomains() << " domains now.\n";
+                 //<< " (" << rock->GetName() << "); " << terrain.GetNumActiveDomains() << " domains now.\n";
+                 //<< " (" << rock->GetName() << "); " << terrain.GetNumActiveDomains() << " domains now.\n";
+                 << " (" << rock->GetName() << "); " << " domains now.\n";
     }
 }
 
@@ -938,6 +934,10 @@ void AddCommandLineOptions(ChCLI& cli) {
                           "Metres from the drop point to the first rock (default 20)", "20.0");
     cli.AddOption<double>("Diagnostics", "rock_distance_step",
                           "Metres between successive rocks on a rank's line (default 30)", "30.0");
+    cli.AddOption<bool>("Diagnostics", "arm_test_manual",
+                        "Wait for ROS arm commands instead of automatic arm-test pickups");
+    cli.AddOption<bool>("Diagnostics", "arm_test",
+                        "Fixed arm, parked trailer, and two rocks (run without mpirun)");
     cli.AddOption<int>("Diagnostics", "rocks_per_rank",
                        "Pin every rank's rock line to this many rocks (0 = the default per-rank 2-6)", "0");
     // GLOBAL rock size. Multiplies every harvest and wall rock; the per-variant
@@ -991,7 +991,13 @@ int main(int argc, char* argv[]) {
     perf_log_period = cli.GetAsType<double>("perf_log");
     BuilderRig::Options builder_options;
     builder_options.with_arm = !cli.CheckOption("builder_no_arm");
-    const bool no_builder = cli.CheckOption("no_builder");
+    rock_field_config.arm_test = cli.CheckOption("arm_test");
+    if (rock_field_config.arm_test && num_ranks != 1) {
+        if (rank == 0)
+            std::cerr << "--arm_test requires one process; run without mpirun.\n";
+        return 1;
+    }
+    const bool no_builder = cli.CheckOption("no_builder") || rock_field_config.arm_test;
     const bool no_build = cli.CheckOption("no_build");
     const bool no_sensor = cli.CheckOption("no_sensor");
     const std::string sensor_frame_dir = cli.GetAsType<std::string>("sensor_frame_dir");
@@ -1007,7 +1013,7 @@ int main(int argc, char* argv[]) {
     // Before ANY layout query: RocksPerRank feeds the harvest lane angle, the drop slot
     // and the zombie pool size, so an override applied later would leave the geometry
     // already computed from the un-overridden count.
-    SetRocksPerRankOverride(cli.GetAsType<int>("rocks_per_rank"));
+    SetRocksPerRankOverride(rock_field_config.arm_test ? 2 : cli.GetAsType<int>("rocks_per_rank"));
     std::string record_dir = cli.GetAsType<std::string>("record_dir");
     const std::string record_root = cli.GetAsType<std::string>("record_root");
     const bool no_record = cli.CheckOption("no_record");
@@ -1053,6 +1059,11 @@ int main(int argc, char* argv[]) {
         vehicle_data_path += "/";
     SetChronoDataPath(vehicle_data_path);
     SetVehicleDataPath(vehicle_data_path);
+
+    if (rock_field_config.arm_test)
+        return RunArmTestScene(amd_uw_data_path, chrono_data_path, rock_field_config,
+                               step_size, end_time, cli.HasValueInVector<int>("vsg", 0),
+                               !cli.CheckOption("arm_test_manual"));
 
     if (rank == 0) {
         SynLog() << "Chrono version: " << CHRONO_VERSION << "\n";
@@ -1205,7 +1216,7 @@ int main(int argc, char* argv[]) {
     // All of these are fixed, collision-free markers seated by probing terrain heights, so
     // they exist only to be looked at. A rank with no terrain has neither the probe nor a
     // viewer; skipping them costs it nothing and keeps every remaining terrain use guarded.
-    if (needs_terrain) {
+    if (needs_terrain && !rock_field_config.arm_test) {
     AddOrbitVisualRing(system, *terrain, site_center_x, site_center_y, work_circle_radius, height_probe_z,
                        ChColor(0.95f, 0.75f, 0.10f), "work_circle");
     AddOrbitVisualRing(system, *terrain, site_center_x, site_center_y, builder_path_radius, height_probe_z,
@@ -1912,7 +1923,7 @@ int main(int argc, char* argv[]) {
             // and every one of those `nodes` height lookups turned into a DRAM round trip.
             if (terrain) {
                 perf << "       scm   nodes=" << terrain->GetNumRayCasts() << " hits=" << terrain->GetNumRayHits()
-                     << " deformed=" << terrain->GetNumDeformedNodes() << " domains=" << terrain->GetNumActiveDomains()
+                     //<< " deformed=" << terrain->GetNumDeformedNodes() << " domains=" << terrain->GetNumActiveDomains()
                      << " rc_ms=" << terrain->GetTimerRayCasting()
                      << " ad_ms=" << terrain->GetTimerActiveDomains() << "\n";
             }

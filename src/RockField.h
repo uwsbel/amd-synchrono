@@ -18,6 +18,9 @@ namespace amd_uw {
 // being handed a config for it. RobotLayout::RocksPerRank is that one function; this
 // struct carries only the things that are the same everywhere.
 struct RockFieldConfig {
+    // Two deterministic targets beside the rover arm instead of a harvest line.
+    bool arm_test = false;
+    double arm_test_side_distance = 1.8;
     double mesh_scale = 0.2;
     double density = 2500.0;
     double first_distance = 20.0;

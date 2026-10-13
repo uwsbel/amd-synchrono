@@ -902,7 +902,7 @@ void RobotRig::UpdateDumpedRockFreeze(double time) {
 // trying to take hold of it.
 //
 // The invariant is the seed heap's: every rock is fixed, and the only dynamic one is
-// the one the gripper has locked. LrvArm::TryLockRock does that unfixing, and
+// the one currently being scooped. LrvArm makes its selected target dynamic, and
 // BuilderArmRosBridge re-fixes the rock once it has been laid.
 std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> RobotRig::GetDeliveredRocks() const {
     std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> out;

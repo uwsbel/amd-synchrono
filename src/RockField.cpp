@@ -148,10 +148,15 @@ std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> AddRockFields(
     const chrono::ChVector3d forward(std::cos(heading), std::sin(heading), 0.0);
     const chrono::ChVector3d left(-std::sin(heading), std::cos(heading), 0.0);
 
-    const int rocks_per_rank = RocksPerRank(robot_index, cycle);
+    const int rocks_per_rank = config.arm_test ? 2 : RocksPerRank(robot_index, cycle);
     for (int i = 0; i < rocks_per_rank; i++) {
         const double distance = config.first_distance + i * config.distance_step + distance_jitter(rng);
-        const chrono::ChVector3d xy = origin + forward * distance + left * lateral_offset(rng);
+        // The arm mount is 1.1 m behind the chassis origin. Both targets
+        // share its forward coordinate, so only base yaw changes between sides.
+        const chrono::ChVector3d xy = config.arm_test
+            ? InitialSpawnPositionForRobot(robot_index, num_robots) - forward * 1.1 +
+                  left * ((i == 0 ? 1.0 : -1.0) * config.arm_test_side_distance)
+            : origin + forward * distance + left * lateral_offset(rng);
         const double terrain_z = terrain.GetHeight(chrono::ChVector3d(xy.x(), xy.y(), height_probe_z));
         const int shape_index = (robot_index * rocks_per_rank + i) % static_cast<int>(rock_visual_meshes.size());
 
