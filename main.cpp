@@ -903,7 +903,7 @@ void AddCommandLineOptions(ChCLI& cli) {
     cli.AddOption<bool>("Diagnostics", "no_build",
                         "Builder drives its lane but never picks or places (cost/divergence "
                         "bisection)");
-    // SCM's HIP ray-cast backend.
+    // SCM's compiled GPU ray-cast backend (CUDA or HIP).
     //
     // It is not a free speedup, it is a DIFFERENT SET OF BODIES. When it succeeds it
     // replaces the CPU ray-cast loop for that whole step (SCMTerrain.cpp ~1446), and it
@@ -915,7 +915,7 @@ void AddCommandLineOptions(ChCLI& cli) {
     // if the vehicle has bellied out, which is its own bug. Under this flag such a
     // belly-out would sink rather than be supported.
     cli.AddOption<bool>("Simulation", "scm_raycast_gpu",
-                        "Use SCM's HIP GPU ray-cast backend (needs triangle-mesh collision "
+                        "Use SCM's GPU ray-cast backend (needs triangle-mesh collision "
                         "geometry on every body that must feel soil; the M113 chassis hull is "
                         "excluded, so a bellied-out hull would sink)");
     // SCM's contact-force GPU backend is enabled by default in Chrono but only fires on a step
@@ -1196,7 +1196,7 @@ int main(int argc, char* argv[]) {
             SynLog() << "SCM terrain: NOT built on rank 0 (headless: --no_sensor). Robot ranks are "
                         "unaffected; this rank steps no soil.\n";
 #ifdef CHRONO_HAS_SCM_GPU
-        SynLog() << "SCM ray-cast: HIP GPU backend " << (scm_raycast_gpu ? "ENABLED" : "disabled")
+        SynLog() << "SCM ray-cast: GPU backend " << (scm_raycast_gpu ? "ENABLED" : "disabled")
                  << " (--scm_raycast_gpu).\n";
         SynLog() << "SCM contact force: GPU backend fires above " << scm_gpu_min_hits
                  << " hits/step (--scm_gpu_min_hits).\n";
@@ -1996,7 +1996,7 @@ int main(int argc, char* argv[]) {
         step_number++;
     }
 
-    // What actually ran. SCM's HIP backend declines per step -- silently, by design --
+    // What actually ran. SCM's GPU backend declines per step -- silently, by design --
     // whenever the candidate bodies carry no triangle-mesh collision geometry, so the
     // only honest way to know whether the GPU did any of the ray-casting is this counter.
     // A run that asked for the GPU and reports 0 steps did every ray cast on the CPU.
