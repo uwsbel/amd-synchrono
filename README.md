@@ -26,6 +26,21 @@ UW_AMD_DATA_DIR    = ${CMAKE_CURRENT_SOURCE_DIR}/data
 
 ## Build
 
+AMD-UW requires **single-precision SCM storage and tiled nodes**. Configure these in
+the Chrono build that `CHRONO_BUILD_DIR` points to, then rebuild Chrono before building
+this demo:
+
+```bash
+cmake -S ~/mountdir/chrono -B ~/mountdir/chrono/build \
+      -DCH_VEHICLE_SCM_USE_DOUBLE=OFF -DCH_VEHICLE_SCM_USE_TILED_NODES=ON
+cmake --build ~/mountdir/chrono/build --parallel 4
+```
+
+These are Chrono build options; passing them only to AMD-UW's CMake does not change
+the linked library. AMD-UW checks Chrono's generated header at compile time and rejects
+double or flat SCM storage. Startup prints `SCM storage: single precision, tiled nodes`.
+Rebuild the demo whenever these Chrono storage options change.
+
 ```bash
 source /opt/ros/humble/setup.bash
 cd ~/mountdir/amd-uw

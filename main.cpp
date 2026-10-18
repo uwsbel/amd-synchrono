@@ -32,7 +32,13 @@
 #include "chrono/solver/ChSolverBB.h"
 #include "chrono/timestepper/ChTimestepper.h"
 
+#include "chrono_vehicle/ChConfigVehicle.h"
 #include "chrono_vehicle/ChVehicleDataPath.h"
+
+#if defined(CHRONO_SCM_USE_DOUBLE) || !defined(CHRONO_SCM_USE_TILED_NODES)
+    #error "AMD-UW requires Chrono built with CH_VEHICLE_SCM_USE_DOUBLE=OFF and CH_VEHICLE_SCM_USE_TILED_NODES=ON"
+#endif
+
 #include <unordered_set>
 
 #include "chrono_vehicle/terrain/SCMTerrain.h"
@@ -1182,6 +1188,7 @@ int main(int argc, char* argv[]) {
     }
 #endif
     if (rank == 0) {
+        SynLog() << "SCM storage: single precision, tiled nodes (Chrono build options).\n";
         SynLog() << "SCM terrain: " << terrain_length << " x " << terrain_width << " m at "
                  << terrain_scm_delta << " m grid (" << terrain_heightmap_file << "), visualization mesh "
                  << (scm_visualization_mesh ? "ON" : "OFF") << ".\n";

@@ -266,12 +266,15 @@ Two ordering rules, both silent when broken:
 
 `SCMTerrain` (Bekker-Wong) over the 1024 × 1024 m `terrain2_graded.png` heightmap. Soil
 parameters and resolution are the `terrain_scm_*` / `scm_*` constants at the top of `main.cpp`.
+The linked Chrono build must use `CH_VEHICLE_SCM_USE_DOUBLE=OFF` and
+`CH_VEHICLE_SCM_USE_TILED_NODES=ON`; AMD-UW checks this at compile time. Tiling applies
+to the sparse deformed-node map; the base-height matrix remains dense, with float entries.
 Read the cost before changing `--scm_delta`:
 
 | | at 0.10 m |
 |---|---|
 | grid nodes | 10241² = **104.9 M** |
-| undeformed heights (dense `ChMatrixDynamic<double>`) | **839 MB per rank** |
+| undeformed heights (dense `ChMatrixDynamic<float>`) | **419.5 MB per terrain-owning rank** |
 | visualization mesh (verts + normals + UV + colour + 209.7 M faces) | **~13.5 GB per rank** |
 
 Both scale as `1/delta²`, and the height matrix is allocated whether or not a node is ever
