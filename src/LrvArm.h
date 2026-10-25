@@ -95,7 +95,31 @@ class LrvArm {
     // in LrvArm.cpp. Phase is internal only -- the state reported over ROS is the separate
     // coarse m_status.state (0 idle / 1 busy / 2 done / 3 failed) -- so adding a value here
     // cannot shift anything a controller compares against.
-    enum class Phase { IDLE, APPROACH, SCOOPING, LIFTING, PLACING, OPENING, RELEASING, RETRACTING, STOWING, DONE, FAILED };
+    // ABORTING is last so the APPROACH..PLACING range checks in Update() exclude it.
+    enum class Phase {
+        IDLE, APPROACH, SCOOPING, LIFTING, PLACING, OPENING, RELEASING, RETRACTING, STOWING, DONE, FAILED, ABORTING
+    };
+
+    // APPROACH runs these in order, each once the previous one has arrived: raise the arm
+    // in place, turn the base to face the rock, move to a hover pose above it, then lower
+    // onto it (the only slow stage; m_bent_arm is set for it).
+    enum class ApproachStage { RAISE, YAW, HOVER, LOWER };
+    // Current pose with the shoulder raised to lift_theta2 and the wrist compensated.
+    std::array<double, 4> RaisedPose() const;
+    // PLACING runs these in order, each once the previous one has arrived: swing the base
+    // round at lift height, tuck elbow and wrist in over the bed with the shoulder still
+    // up, lower the shoulder to a hover pose above the drop point, then lower slowly onto
+    // it. Release timing (place_min_settle / place_timeout) starts at LOWER.
+    enum class CarryStage { SWING, TUCK, HOVER, LOWER };
+    // Largest |commanded - slewed| joint angle; below ~0.01 rad a staged move has arrived.
+    double JointCommandError() const;
+    // The pose the arm reaches braking from its current joint rates; see Abort.
+    std::array<double, 4> StopPose() const;
+    // Diagnostic: log the contacts among the jaws, roof and target rock; see
+    // log_claw_contacts in LrvArm.cpp.
+    void LogClawContacts(double time);
+    // Freezes or eases the jaws when they press too hard; see squeeze_force_limit.
+    void ClawForceGuard(double time);
 
     void CommandJointAngles(const std::array<double, 4>& theta);
     void CommandFingerPosition(double close_pos);
@@ -106,9 +130,17 @@ class LrvArm {
     static double MotorAngleForJoint(int joint, double theta);
     static double MotorRateForJoint(int joint, double theta_rate);
     void OpenGripper();
+    // Re-open the jaws and go back to the grab pose for another closure, or fail with
+    // error_code 7 once max_grasp_retries is spent.
+    void Regrasp(double time, const char* reason);
+    // True while the rock is still coming up with the claw during LIFTING.
+    bool RockRisingWithClaw(double tool_rise) const;
     chrono::ChVector3d GripperCenter() const;
     double ToolSpeed() const;
     void FinishDone();
+    // Fail, but if the claw may be holding the rock, open it and wait for the rock to
+    // fall clear (Phase::ABORTING) before reporting -- see abort_clear_time.
+    void Abort(double time, int error_code);
     void FinishFailed(int error_code);
 
     chrono::ChSystem* m_system;
@@ -166,6 +198,22 @@ class LrvArm {
     double m_close_pos = 0.0;
     double m_lift_angle = 0.0;
     double m_contact_since = -1.0;
+    // Rock and end-effector heights when LIFTING began, for the grip check.
+    double m_lift_rock_z = 0.0;
+    double m_lift_tool_z = 0.0;
+    bool m_grip_checked = false;
+    int m_grasp_retries = 0;
+    int m_abort_error = 0;
+    bool m_abort_folding = false;
+    bool m_abort_wait_stop = false;
+    double m_next_contact_log = 0.0;
+    // Force guard state: how far the jaws have been eased open while holding, when they may
+    // next be eased, and when the closing guard may next log.
+    double m_hold_backoff_total = 0.0;
+    double m_next_backoff = 0.0;
+    double m_next_guard_log = 0.0;
+    ApproachStage m_approach_stage = ApproachStage::RAISE;
+    CarryStage m_carry_stage = CarryStage::SWING;
     bool m_bent_arm = false;
 };
 

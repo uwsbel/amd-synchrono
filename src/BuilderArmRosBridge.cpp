@@ -30,7 +30,14 @@ namespace {
 // near unity, so distance ~ |offset + 0.14| and the miss vanishes around -0.14. Backing
 // off slightly from that leaves margin on both sides, since rocks in a heap differ in
 // height by more than the residual error.
-constexpr double grab_z_offset = -0.13;
+//
+// Raised from -0.13 to -0.09 after the claw was rebuilt (wider, centred pocket, jaws stopping
+// short of centre). With -0.13 the rock's centre sat 0.22-0.24 m deep in the builder's claw
+// against 0.17-0.20 m on the rover (run_20261022_233515), i.e. the claw was aimed ~4 cm too
+// deep and the arm pressed it down onto the rock: the claw settled 0.26-0.29 m short of its
+// target with ~400 N on the rock before the jaws closed (run_20261023_033028). -0.09 brings
+// the builder to the rover's depth while staying well below +0.05, which missed.
+constexpr double grab_z_offset = -0.09;
 // Release height above the terrain at the wall slot. The rock is let go from rest, so
 // this is a short drop that lets it seat itself on the regolith rather than being
 // pressed into it by the fingers.

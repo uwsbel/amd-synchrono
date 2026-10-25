@@ -2,9 +2,11 @@
 
 #include <array>
 #include <cmath>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 
@@ -30,13 +32,43 @@ namespace amd_uw {
 
 namespace {
 
-constexpr double approach_2_time = 1.0;
 constexpr double approach_timeout = 16.0;
 constexpr double scoop_timeout = 8.0;
 constexpr double scoop_contact_dwell = 0.12;
 constexpr double scoop_contact_force = 1.0;
 constexpr double jaw_open_angle = 1.35;
 constexpr double jaw_close_rate = 0.1;
+// Hinge travel from open to fully closed. The hooks meet exactly on the centreline at
+// jaw_open_angle, so this stops 0.04 rad short of it, leaving ~1 cm between each hook
+// tip and the centreline (~2 cm gap; the smallest rock is 19 cm across). It used to be
+// jaw_open_angle + 0.05: 0.05 rad PAST centre, so the two hook plates were driven
+// through each other whenever the claw was closed. The hinge motors are rigid position
+// constraints, so the solver fought them against the jaw-jaw contact for as long as the
+// claw stayed shut -- the builder's claw never read as still at the slot, and in
+// run_20261022_231535 it blew up from a standstill after holding a rock closed for 2 s.
+constexpr double jaw_closed_travel = jaw_open_angle - 0.04;
+// Claw contact diagnostic (LogClawContacts): on/off, the closure fraction above which it
+// logs, and how often.
+constexpr bool log_claw_contacts = true;
+constexpr double claw_log_min_closure = 0.5;
+constexpr double claw_log_period = 0.25;
+// Inside of the closed claw, effector frame. Both the jaw-to-jaw (Y) and cheek-to-cheek
+// (X) widths are 2 * claw_inner_half, centred on X = claw_center_x. The rocks are
+// 0.19-0.27 m across, and the old 0.26 m pocket left them about 1 cm, so whether the
+// tip hooks swung under a rock or landed on its top edge came down to its yaw. 0.31 m
+// gives ~2-6 cm. Depth (roof to hook, 0.23 m) is unchanged: the tallest rock is 0.193
+// m and the back plates are kept short so they clear the rover chassis.
+constexpr double claw_inner_half = 0.155;
+// Centred on the hinge midpoint, which is the point the grab pose aims at the rock
+// (GripperCenter). At -0.075 the pocket sat 7.5 cm off the aim point along the hinge
+// axis, and every rover grab in run_20261020_185042 began with the rock 9-14 cm off
+// the pocket centre that way -- far enough for a cheek to land on it. The wrist is at
+// X=0 directly behind the claw and the elbow on the -X side, so this moves the pocket
+// away from the arm, not into it.
+constexpr double claw_center_x = 0.0;
+constexpr double jaw_plate_thickness = 0.02;
+// Hinges sit on the outer face of each back plate.
+constexpr double jaw_pivot_y = claw_inner_half + jaw_plate_thickness;
 // APPROACH settle gating: judge the pose only once the gripper has actually
 // arrived and quieted, then sanity-check the reach.
 constexpr double approach_min_settle = 0.4;  // min time at a pose before judging it
@@ -44,7 +76,53 @@ constexpr double settle_speed_tol = 0.05;    // gripper speed (m/s) below which 
 constexpr double divergence_abort = 1.0;     // gripper this far off the target => bad pose, fail
 constexpr double control_dt = 0.1;
 constexpr double finger_close_pos = 0.145;
+// A rock touching one jaw and the roof only counts as held once the jaws have swung
+// far enough for the tip hooks to be under it. Below this, the roof is just resting on
+// the rock and one jaw is grazing its side. Both jaws clamping counts at any closure.
+constexpr double min_cradle_closure = 0.65 * finger_close_pos;
+// Jaw force guard (ClawForceGuard), checked every physics step while a claw is closing or
+// holding. The jaws are rigid position motors with no force limit; a rock wedged between
+// the hooks was driven on into and fired out at 17 m/s (run_20261022_233515, t=185.17),
+// and a pinch there reached 1.59 kN (t=123.5). Normal grips and carries in that run stayed
+// at 0-170 N. While closing, on any step past squeeze_force_limit the jaws hold still for
+// that step and carry on closing once it drops back -- so they close as far as they can
+// without squeezing harder than the limit. (A one-shot freeze stopped them at 9-29%
+// closure on a first-touch spike, and the builder lifted empty claws or dropped loosely
+// held rocks: run_20261023_033028.) Roof-on-rock force is not counted: that is the arm
+// pressing the claw onto the rock, not the jaws squeezing it. While holding, past hold_force_limit
+// they ease open by hold_backoff_closure (~0.01 rad of hinge), at most once per
+// hold_backoff_interval and hold_backoff_max (~0.05 rad) in all, so the rock is not dropped.
+constexpr double squeeze_force_limit = 300.0;
+constexpr double hold_force_limit = 500.0;
+constexpr double hold_backoff_closure = 0.0011;
+constexpr double hold_backoff_max = 0.0055;
+constexpr double hold_backoff_interval = 0.05;
+// Settled gripper-to-grab-target distance below which the claw is allowed to close, at
+// geometry_scale 1. Kept under the 0.30 m pivot gap so the rock is actually between the
+// jaws. The fingers are 1x everywhere, but the miss is a TIP POSITION error and grows
+// with link length: the 2x builder arm settles 0.17-0.24 m off its targets, so this
+// scales with m_geometry_scale like divergence_abort does.
+constexpr double grab_accept_dist = 0.15;
+// Grip check during LIFTING: once the end effector has risen grip_check_rise, the rock
+// must have risen at least grip_follow_ratio of that, or the claw came up empty.
+constexpr double grip_check_rise = 0.10;
+constexpr double grip_follow_ratio = 0.5;
+constexpr int max_grasp_retries = 1;
 constexpr double lift_theta2 = chrono::CH_PI / 2.8;
+// HOVER is the grab pose with the shoulder this much higher (wrist compensated, as in
+// LIFTING), so LOWER brings the claw down onto the rock from above rather than in from
+// the side. About 0.4 m of clearance on the rover's ~2 m reach, 0.6 m on the builder's.
+constexpr double hover_lift = 0.2;
+// The same for the drop: the shoulder this much above the place pose. The bed is close
+// to the arm, so this is ~0.2-0.4 m at the claw -- enough for a rock hanging ~0.25 m
+// below the claw centre to clear the 0.3 m bed walls on the way in.
+constexpr double place_hover_lift = 0.3;
+// Joint rate and acceleration while carrying a rock to the bed (all PLACING stages but
+// the final lowering), well under joint_slew_rate / joint_accel_rate: a carried rock
+// swung at full rate is what hits things, and the reaction is what shoves the trailer
+// round its hitch.
+constexpr double carry_slew_rate = 0.6;
+constexpr double carry_accel_rate = 1.0;
 constexpr double lift_speed = 0.5;
 constexpr double lift_delay = 1.5;
 constexpr double place_tol = 0.15;
@@ -58,7 +136,19 @@ constexpr double stow_hold_time = 2.0;
 // abandoned after retract_timeout so a stuck joint cannot strand the arm over the bed.
 constexpr double retract_tol = 0.05;
 constexpr double retract_timeout = 4.0;
-constexpr double total_timeout = 45.0;
+// Covers a full builder cycle (~36 s with the staged approach) plus one regrasp. The
+// builder controller gives a command 90 s of sim time (command_timeout_sim_s).
+constexpr double total_timeout = 60.0;
+// A failure that happens with the rock possibly in the claw is not reported until the
+// jaws are open and the rock has been out of contact this long. The builder's bridge
+// freezes the rock (SetFixed) the moment it sees FAILED, wherever it is; frozen inside a
+// closed, moving claw it is an immovable body the rigid motors drive straight into,
+// which is what blew the builder arm apart in run_20261020_205818 at t=24.33.
+constexpr double abort_clear_time = 0.5;
+// After abort_timeout the arm folds up to pull the claw off a rock that is still in
+// it; after abort_hard_timeout the failure is reported regardless.
+constexpr double abort_timeout = 3.0;
+constexpr double abort_hard_timeout = 8.0;
 // Max rate any joint's COMMANDED angle may change, rad/s. The largest pose change
 // in the sequence is roughly pi rad (rest/stow to a grab pose), so ~2 s to cross it
 // -- comfortably inside close_timeout (8 s) and place_timeout (6 s), and slower
@@ -182,6 +272,83 @@ class RockContactPartners final : public chrono::ChContactContainer::ReportConta
 
   private:
     const chrono::ChContactable* m_target;
+};
+
+// Diagnostic: every contact among the two jaws, the end effector (roof) and the target
+// rock, plus the rock against anything else. Logged by LogClawContacts while the claw is
+// closing or closed, to show whether the jaws are driven into each other (jaw1-jaw2,
+// jaw-roof) and what is pushing on the rock.
+class ClawContactReport final : public chrono::ChContactContainer::ReportContactCallback {
+  public:
+    struct Pair {
+        int count = 0;
+        double max_force = 0.0;        // largest |reaction force| over the pair's contacts, N
+        double max_penetration = 0.0;  // largest overlap (negative contact distance), m
+        void Add(double force, double distance) {
+            ++count;
+            max_force = std::max(max_force, force);
+            max_penetration = std::max(max_penetration, -distance);
+        }
+    };
+
+    ClawContactReport(const chrono::ChBodyAuxRef* jaw_1, const chrono::ChBodyAuxRef* jaw_2,
+                      const chrono::ChBodyAuxRef* roof, const chrono::ChBodyAuxRef* rock)
+        : m_jaw_1(jaw_1), m_jaw_2(jaw_2), m_roof(roof), m_rock(rock) {}
+
+    bool OnReportContact(const chrono::ChVector3d&,
+                         const chrono::ChVector3d&,
+                         const chrono::ChMatrix33<>&,
+                         double distance,
+                         double,
+                         const chrono::ChVector3d& reaction_force,
+                         const chrono::ChVector3d&,
+                         chrono::ChContactable* contact_a,
+                         chrono::ChContactable* contact_b,
+                         int) override {
+        const int a = Role(contact_a), b = Role(contact_b);
+        if (a < 0 && b < 0)
+            return true;
+        const double force = reaction_force.Length();
+        const auto is = [&](int x, int y) { return (a == x && b == y) || (a == y && b == x); };
+        if (is(kJaw1, kJaw2))
+            jaw_jaw.Add(force, distance);
+        else if (is(kJaw1, kRoof) || is(kJaw2, kRoof))
+            jaw_roof.Add(force, distance);
+        else if (is(kRock, kJaw1))
+            rock_jaw_1.Add(force, distance);
+        else if (is(kRock, kJaw2))
+            rock_jaw_2.Add(force, distance);
+        else if (is(kRock, kRoof))
+            rock_roof.Add(force, distance);
+        else if (a == kRock || b == kRock) {
+            rock_other.Add(force, distance);
+            auto* other = a == kRock ? contact_b : contact_a;
+            auto* item = other ? other->GetPhysicsItem() : nullptr;
+            if (force >= rock_other_top_force) {
+                rock_other_top_force = force;
+                rock_other_top = item && !item->GetName().empty() ? item->GetName() : "<unnamed>";
+            }
+        }
+        return true;
+    }
+
+    Pair jaw_jaw, jaw_roof, rock_jaw_1, rock_jaw_2, rock_roof, rock_other;
+    std::string rock_other_top;  // the non-claw body pushing hardest on the rock
+    double rock_other_top_force = 0.0;
+
+  private:
+    enum { kJaw1, kJaw2, kRoof, kRock };
+    int Role(const chrono::ChContactable* c) const {
+        if (c == static_cast<const chrono::ChContactable*>(m_jaw_1)) return kJaw1;
+        if (c == static_cast<const chrono::ChContactable*>(m_jaw_2)) return kJaw2;
+        if (c == static_cast<const chrono::ChContactable*>(m_roof)) return kRoof;
+        if (m_rock && c == static_cast<const chrono::ChContactable*>(m_rock)) return kRock;
+        return -1;
+    }
+    const chrono::ChBodyAuxRef* m_jaw_1;
+    const chrono::ChBodyAuxRef* m_jaw_2;
+    const chrono::ChBodyAuxRef* m_roof;
+    const chrono::ChBodyAuxRef* m_rock;
 };
 
 void PrintRockDiagnostic(chrono::ChSystem* system, const chrono::ChBodyAuxRef* rock,
@@ -485,8 +652,9 @@ LrvArm::LrvArm(chrono::ChSystem* system,
     // Close the opening under the claw joint, on the proximal (-Z) side of
     // the pocket. Attach to the end effector, not the rotating jaw cheeks.
     // Jaw plates start at effector Z=0.08 when closed; the cap ends at 0.07.
-    const chrono::ChVector3d roof_size(0.30, 0.32, 0.02);
-    const chrono::ChFramed roof_frame(chrono::ChVector3d(-0.075, 0.0, 0.06), chrono::QUNIT);
+    // Spans the full pocket in X and reaches 0.01 past each hinge in Y, as before.
+    const chrono::ChVector3d roof_size(2.0 * jaw_pivot_y, 2.0 * (jaw_pivot_y + 0.01), jaw_plate_thickness);
+    const chrono::ChFramed roof_frame(chrono::ChVector3d(claw_center_x, 0.0, 0.06), chrono::QUNIT);
     m_end_effector->AddVisualShape(
         chrono_types::make_shared<chrono::ChVisualShapeBox>(roof_size.x(), roof_size.y(), roof_size.z()),
         roof_frame);
@@ -499,7 +667,7 @@ LrvArm::LrvArm(chrono::ChSystem* system,
     const std::array<double, 2> jaw_side = {1.0, -1.0};
     for (size_t i = 0; i < jaws.size(); ++i) {
         const double side = jaw_side[i];
-        const chrono::ChVector3d pivot_local(0.0, side * 0.15, 0.05);
+        const chrono::ChVector3d pivot_local(0.0, side * jaw_pivot_y, 0.05);
         const chrono::ChVector3d pivot_world = effector_frame.TransformPointLocalToParent(pivot_local);
         const auto open_rot = effector_frame.GetRot() * chrono::QuatFromAngleX(-side * jaw_open_angle);
         jaws[i]->SetFrameRefToAbs(chrono::ChFramed(pivot_world, open_rot));
@@ -511,19 +679,24 @@ LrvArm::LrvArm(chrono::ChSystem* system,
         SetVisualShapesVisible(jaws[i], false);
 
         // Four moving plates per jaw; the cap above stays on the end effector.
+        // Hook and cheeks run from the back plate's inner face to the claw centreline.
+        const double plate_width_x = 2.0 * jaw_pivot_y;
+        const double inward_y = -side * 0.5 * (jaw_pivot_y + 0.5 * jaw_plate_thickness);
+        const double inward_len = jaw_pivot_y - 0.5 * jaw_plate_thickness;
+        const double cheek_x = claw_inner_half + 0.5 * jaw_plate_thickness;
         const std::array<std::array<double, 6>, 4> jaw_parts = {{
             // 1. Main back plate (shortened in Z so it doesn't hit the rover chassis)
-            {{-0.075, -side * 0.01, 0.15, 0.30, 0.02, 0.24}},
-            
+            {{claw_center_x, -side * 0.5 * jaw_plate_thickness, 0.15, plate_width_x, jaw_plate_thickness, 0.24}},
+
             // 2. Tip hook (angles 90 deg inward to meet exactly in the middle)
-            // Reaches exactly 0.15m inward to close the 0.30m gap between the hinge pivots.
-            {{-0.075, -side * 0.08, 0.26, 0.30, 0.14, 0.02}},
-            
+            // Reaches inward to close the gap between the hinge pivots.
+            {{claw_center_x, inward_y, 0.26, plate_width_x, inward_len, jaw_plate_thickness}},
+
             // 3. Left Cheek (side wall to keep rocks from sliding out)
-            {{-0.215, -side * 0.08, 0.15, 0.02, 0.14, 0.24}},
-            
+            {{claw_center_x - cheek_x, inward_y, 0.15, jaw_plate_thickness, inward_len, 0.24}},
+
             // 4. Right Cheek (side wall to keep rocks from sliding out)
-            {{ 0.065, -side * 0.08, 0.15, 0.02, 0.14, 0.24}},
+            {{claw_center_x + cheek_x, inward_y, 0.15, jaw_plate_thickness, inward_len, 0.24}},
         }};
         for (const auto& part : jaw_parts) {
             const chrono::ChVector3d center(part[0], part[1], part[2]);
@@ -583,17 +756,15 @@ LrvArm::LrvArm(chrono::ChSystem* system,
         AddLink<chrono::ChLinkMotorRotationAngle>(system, m_elbow, m_end_effector, joint_elbow_effector);
     const chrono::ChQuaternion<> hinge_rot = effector_frame.GetRot() * chrono::QuatFromAngleY(chrono::CH_PI_2);
     const std::array<chrono::ChVector3d, 2> jaw_pivots = {
-        effector_frame.TransformPointLocalToParent({0.0, 0.15, 0.05}),
-        effector_frame.TransformPointLocalToParent({0.0, -0.15, 0.05}),
+        effector_frame.TransformPointLocalToParent({0.0, jaw_pivot_y, 0.05}),
+        effector_frame.TransformPointLocalToParent({0.0, -jaw_pivot_y, 0.05}),
     };
     m_motor_finger_1 = AddLink<chrono::ChLinkMotorRotationAngle>(
         system, m_end_effector, m_finger_1, chrono::ChFramed(jaw_pivots[0], hinge_rot));
     m_motor_finger_2 = AddLink<chrono::ChLinkMotorRotationAngle>(
         system, m_end_effector, m_finger_2, chrono::ChFramed(jaw_pivots[1], hinge_rot));
-
     const std::array<std::shared_ptr<chrono::ChLinkMotorRotationAngle>, 2> finger_motors = {
         m_motor_finger_1, m_motor_finger_2};
-    const std::array<double, 2> finger_sign = {1.0, -1.0};
     for (int i = 0; i < 2; ++i) {
         m_finger_fn[i] = chrono_types::make_shared<chrono::ChFunctionSetpoint>();
         m_finger_fn[i]->SetSetpointAndDerivatives(0.0, 0.0, 0.0);
@@ -659,6 +830,9 @@ bool LrvArm::StartPickPlace(double command_seq,
     m_next_tick = time;
     m_close_pos = 0.0;
     m_contact_since = -1.0;
+    m_hold_backoff_total = 0.0;
+    m_grip_checked = false;
+    m_grasp_retries = 0;
     m_bent_arm = false;
 
     // Python is the sole IK authority: both the grab and place poses must arrive
@@ -704,7 +878,10 @@ bool LrvArm::StartPickPlace(double command_seq,
     std::cout << "[LrvArm " + m_log_tag + "] grab_theta=(" << m_grab_theta[0] << "," << m_grab_theta[1] << ","
               << m_grab_theta[2] << "," << m_grab_theta[3] << ") -> starting APPROACH\n";
 
-    CommandJointAngles({m_grab_theta[0], m_grab_theta[1], 0.0, 0.0});
+    // Stage 0 of the approach: fold up in place before anything swings. See
+    // ApproachStage.
+    m_approach_stage = ApproachStage::RAISE;
+    CommandJointAngles(RaisedPose());
     m_phase = Phase::APPROACH;
     return true;
 }
@@ -719,48 +896,141 @@ void LrvArm::Update(double time) {
     if (m_phase == Phase::IDLE || m_phase == Phase::DONE || m_phase == Phase::FAILED)
         return;
 
+    LogClawContacts(time);
+    ClawForceGuard(time);
+
+    if (m_phase == Phase::ABORTING) {
+        // Jaws are opening on a rock the claw may still hold; joint commands are left
+        // alone so the arm finishes its current move smoothly. Report the failure only
+        // once the rock is out of contact with the claw AND at rest, because the
+        // builder's bridge freezes it in place the moment it sees FAILED: frozen in the
+        // claw it is an immovable body the motors drive into, and frozen mid-fall it is
+        // left hanging in the air.
+        if (m_abort_wait_stop) {
+            if (JointCommandError() >= 0.01 && time - m_phase_time < abort_timeout)
+                return;  // still braking
+            m_abort_wait_stop = false;
+            OpenGripper();
+            m_phase_time = time;  // the clear/timeout windows start once the jaws open
+            m_contact_since = time;
+        }
+        const auto contact = GetBucketContactState(
+            m_system, m_end_effector.get(), m_finger_1.get(), m_finger_2.get(), m_target_rock.get());
+        if (contact.AnyJaw() || contact.bucket || m_target_rock->GetPosDt().Length() > settle_speed_tol)
+            m_contact_since = time;  // last time the rock was touching the claw or moving
+        const bool clear = m_applied_close_pos <= 0.005 && time - m_contact_since >= abort_clear_time;
+        const double elapsed = time - m_phase_time;
+        // Still held after abort_timeout: fold the arm up in place to pull the open
+        // claw off the rock, the same move RETRACTING makes. Issued once.
+        if (!clear && elapsed > abort_timeout && !m_abort_folding) {
+            m_abort_folding = true;
+            std::cout << "[LrvArm " + m_log_tag + "] ABORTING: rock still in the claw after " << elapsed
+                      << " s; raising the arm to shed it\n";
+            CommandJointAngles(RaisedPose());
+        }
+        if (clear || elapsed > abort_hard_timeout) {
+            std::cout << "[LrvArm " + m_log_tag + "] ABORTING->FAILED t=" << time << " error_code=" << m_abort_error
+                      << (clear ? " (rock at rest, clear of the claw)" : " (timeout, rock may still touch the claw)")
+                      << "\n";
+            FinishFailed(m_abort_error);
+        }
+        return;
+    }
+
     if (time - m_start_time > total_timeout) {
-        FinishFailed(4);
+        Abort(time, 4);
         return;
     }
 
     if (m_target_rock && m_phase >= Phase::APPROACH && m_phase <= Phase::PLACING) {
-        const double v = m_target_rock->GetPosDt().Length();
-        const double w = m_target_rock->GetAngVelParent().Length();
-        if (v > 5.0 || w > 40.0) {
+        // Launched means fast in the world AND relative to the claw. World speed alone
+        // flags a rock carried in the builder's claw, which legitimately moves at 5+ m/s
+        // (the 2x arm's tip at 1.5 rad/s joint slew; run_20261020_205818, t=24.0).
+        // Relative speed alone flags a rock lying still while the claw swings past it
+        // during the approach (run_20261022_180153: every grab aborted with the rock at
+        // v=0 and the claw at 5-8 m/s).
+        const double v_abs = m_target_rock->GetPosDt().Length();
+        const double w_abs = m_target_rock->GetAngVelParent().Length();
+        const double v_rel = (m_target_rock->GetPosDt() - m_end_effector->GetPosDt()).Length();
+        const double w_rel = (m_target_rock->GetAngVelParent() - m_end_effector->GetAngVelParent()).Length();
+        if ((v_abs > 5.0 && v_rel > 5.0) || (w_abs > 40.0 && w_rel > 40.0)) {
             PrintRockDiagnostic(m_system, m_target_rock.get(), m_log_tag, time);
-            std::cout << "[LrvArm " + m_log_tag + "] rock launched (v=" << v << " w=" << w
-                      << ") t=" << time << " -> aborting grab\n";
+            std::cout << "[LrvArm " + m_log_tag + "] rock launched (v=" << v_abs << " v_rel=" << v_rel
+                      << " w=" << w_abs << " w_rel=" << w_rel << ") t=" << time << " -> aborting grab\n";
             m_target_rock->SetPosDt(chrono::VNULL);
             m_target_rock->SetAngVelParent(chrono::VNULL);
-            FinishFailed(6);
+            Abort(time, 6);
             return;
         }
     }
 
     if (m_phase == Phase::APPROACH) {
         const double elapsed = time - m_phase_time;
-        if (!m_bent_arm && elapsed > approach_2_time) {
-            CommandJointAngles(m_grab_theta);
-            m_bent_arm = true;
-            m_phase_time = time;  // begin settle window for the first correction
+        // Each stage starts only once the previous one has ARRIVED (the slewed setpoint
+        // has reached its command; the motors track it exactly). Base yaw used to swing
+        // together with the shoulder while the elbow straightened, so the open claw swept
+        // sideways at working height and could strike the target or a frozen neighbour
+        // in the heap side-on (run_20261020_205818). Now the arm raises, turns to face the
+        // rock, moves to a hover pose above it, and only then lowers onto it.
+        //
+        // No stage straightens the elbow while the shoulder is low. (Coming from stow,
+        // HOVER does pass the elbow through 0, but with the shoulder still ~45 deg up, so
+        // the claw is metres above the ground.) Folding to the stow elbow angle straight
+        // from a grab pose swept the claw 1.5 m outward through the heap: it flung
+        // seed_rock_b0_2 5 m and every later grab came down where the rock used to be
+        // (run_20261022_182328, t=165). A straight arm at the grab shoulder angle puts the
+        // builder's claw 5.1 m out over a target 2.9 m away, and lowering from there drags
+        // it inward across the pile.
+        if (!m_bent_arm) {
+            if (JointCommandError() >= 0.01)
+                return;
+            switch (m_approach_stage) {
+                case ApproachStage::RAISE: {
+                    m_approach_stage = ApproachStage::YAW;
+                    auto yawed = m_cmd_theta;  // the raised pose, now arrived
+                    yawed[0] = m_grab_theta[0];
+                    CommandJointAngles(yawed);
+                    break;
+                }
+                case ApproachStage::YAW:
+                    m_approach_stage = ApproachStage::HOVER;
+                    CommandJointAngles({m_grab_theta[0], m_grab_theta[1] + hover_lift, m_grab_theta[2],
+                                        m_grab_theta[3] - hover_lift});
+                    break;
+                case ApproachStage::HOVER:
+                    // Lowering runs at scoop_approach_rate; see AdvanceJointCommands.
+                    m_approach_stage = ApproachStage::LOWER;
+                    CommandJointAngles(m_grab_theta);
+                    m_bent_arm = true;
+                    m_phase_time = time;  // begin settle window for the first correction
+                    break;
+                case ApproachStage::LOWER:
+                    break;
+            }
+            std::cout << "[LrvArm " + m_log_tag + "] approach stage " << static_cast<int>(m_approach_stage)
+                      << " t=" << time << "\n";
             return;
         }
-
-        if (!m_bent_arm)
-            return;
+        // A jaw touching the rock on the way down only short-cuts to closure when the
+        // claw is already close to the grab target and the jaws are fully open (on a
+        // regrasp they may still be opening). Otherwise the rock is beside the claw,
+        // and closing there just pushes it away.
         const auto approach_contact = GetBucketContactState(
             m_system, m_end_effector.get(), m_finger_1.get(), m_finger_2.get(), m_target_rock.get());
-        if (approach_contact.AnyJaw()) {
+        const double approach_err = (m_grab_target_world - GripperCenter()).Length();
+        if (approach_contact.AnyJaw() && approach_err <= grab_accept_dist * m_geometry_scale &&
+            m_applied_close_pos <= 0.005) {
             std::cout << "[LrvArm " + m_log_tag + "] BUCKET CONTACT during approach t=" << time
-                      << "; switching to claw closure\n";
+                      << " |gripper-target|=" << approach_err << "; holding pose and closing claw\n";
+            // Stop where the contact happened instead of shoving the rock the rest of
+            // the way, and lift from this pose rather than the original grab pose.
+            m_grab_theta = m_applied_theta;
+            CommandJointAngles(m_grab_theta);
             m_phase = Phase::SCOOPING;
             m_phase_time = time;
             m_next_tick = time;
             m_contact_since = -1.0;
-
-            // m_close_pos = m_applied_close_pos;
-            // CommandFingerPosition(m_close_pos);
+                    m_hold_backoff_total = 0.0;
             return;
         }
         // Opposite finger velocities can cancel while the wrist rotates, so test each
@@ -801,10 +1071,9 @@ void LrvArm::Update(double time) {
 
         // A solved target only gets the scoop into position. Pickup is confirmed later
         // by the solver's actual bucket-to-rock contact force, never by target distance.
-        constexpr double grab_accept_dist = 0.35;
-        if (err > grab_accept_dist) {
+        if (err > grab_accept_dist * m_geometry_scale) {
             std::cout << "[LrvArm " + m_log_tag + "] settled grab pose missed target: err=" << err
-                      << " m (accept " << grab_accept_dist << " m) -> failing\n";
+                      << " m (accept " << grab_accept_dist * m_geometry_scale << " m) -> failing\n";
             FinishFailed(2);
             return;
         }
@@ -817,6 +1086,7 @@ void LrvArm::Update(double time) {
         m_phase_time = time;
         m_next_tick = time;
         m_contact_since = -1.0;
+            m_hold_backoff_total = 0.0;
         return;
     }
 
@@ -829,36 +1099,65 @@ void LrvArm::Update(double time) {
         const auto contact = GetBucketContactState(
             m_system, m_end_effector.get(), m_finger_1.get(), m_finger_2.get(), m_target_rock.get());
 
-        // A grip is securely pinned if it touches both jaws, OR one jaw and the roof.
-        bool snug = (contact.jaw_1 && contact.jaw_2) || 
-                    (contact.jaw_1 && contact.bucket) || 
-                    (contact.jaw_2 && contact.bucket);
+        // Held if both jaws clamp it, or one jaw and the roof once the jaws are closed
+        // far enough to cradle it. The roof alone resting on the rock while one jaw
+        // grazes its side is the common false positive, so that needs the closure.
+        const bool clamped = contact.jaw_1 && contact.jaw_2;
+        const bool cradled = contact.AnyJaw() && contact.bucket && m_applied_close_pos >= min_cradle_closure;
+        // A single 0.1 s contact snapshot is not a grip; require it to persist, and HOLD
+        // the jaws while it does. Closing on through the dwell drove each jaw another
+        // ~5.5 deg (~2.5 cm at the tip) into a rock the rigid motors cannot yield to, and
+        // spun it up to 40-55 rad/s (run_20261022_182328: four "rock launched" aborts, all
+        // with both jaws in contact). If the contact goes away, closing resumes.
+        if (clamped || cradled) {
+            if (m_contact_since < 0.0)
+                m_contact_since = time;
+            m_close_pos = m_applied_close_pos;
+            CommandFingerPosition(m_close_pos);
+        } else {
+            m_contact_since = -1.0;
+        }
+        const bool snug = m_contact_since >= 0.0 && time - m_contact_since >= scoop_contact_dwell;
 
         if (snug) {
-            std::cout << "[LrvArm " + m_log_tag + "] CLAW SNUG t=" << time << "; locking jaws and beginning lift\n";
+            std::cout << "[LrvArm " + m_log_tag + "] CLAW SNUG t=" << time << " jaw_closure=" << m_applied_close_pos
+                      << (clamped ? " (clamped)" : " (cradled)") << "; locking jaws and beginning lift\n";
             m_lift_angle = m_grab_theta[1];
             m_phase = Phase::LIFTING;
             m_phase_time = time;
-            
-            // RELAX THE GRIP SLIGHTLY. Since the motors are infinitely rigid, 
-            // we must add a tiny bit of slack so the rock doesn't bind during the lift.
-            // 0.005 opens the jaws by ~3 degrees: enough to release constraint pressure, 
-            // but not enough to drop the rock out of the enclosed cheeks.
-            m_close_pos = std::max(0.0, m_close_pos - 0.005);
+            m_lift_rock_z = m_target_rock->GetPos().z();
+            m_lift_tool_z = m_end_effector->GetPos().z();
+            m_grip_checked = false;
+
+            // Freeze the jaws where they are. The command runs up to one tick ahead of
+            // the slewed closure, so holding the command would keep squeezing. Backing
+            // off (the old -0.005) released a clamp outright and dropped the rock.
+            m_close_pos = m_applied_close_pos;
             CommandFingerPosition(m_close_pos);
             return;
         }
 
         // Keep rotating the jaws inward since we haven't secured the rock yet.
+        if (m_contact_since >= 0.0)
+            return;  // holding through the dwell
         m_close_pos = std::min(m_close_pos + jaw_close_rate * control_dt, finger_close_pos);
         CommandFingerPosition(m_close_pos);
 
-        // Empty air fallback (if it misses the rock completely and closes all the way)
-        if (m_close_pos >= finger_close_pos) {
+        // Closed all the way without a confirmed grip. The rock may still be loosely
+        // cradled, so lift anyway and let the grip check in LIFTING decide.
+        if (m_applied_close_pos >= finger_close_pos - 1e-6) {
             std::cout << "[LrvArm " + m_log_tag + "] CLAW CLOSED FULLY t=" << time << "; beginning lift\n";
             m_lift_angle = m_grab_theta[1];
             m_phase = Phase::LIFTING;
             m_phase_time = time;
+            m_lift_rock_z = m_target_rock->GetPos().z();
+            m_lift_tool_z = m_end_effector->GetPos().z();
+            m_grip_checked = false;
+            return;
+        }
+        if (time - m_phase_time > scoop_timeout) {
+            std::cout << "[LrvArm " + m_log_tag + "] claw closure timed out t=" << time << "\n";
+            Regrasp(time, "closure timed out");
             return;
         }
         return;
@@ -868,11 +1167,32 @@ void LrvArm::Update(double time) {
         if (time - m_phase_time < lift_delay)
             return;
 
+        // Confirm the rock is coming up with the claw before carrying it to the bed.
+        // Checked once at grip_check_rise and again at the top of the lift.
+        const double tool_rise = m_end_effector->GetPos().z() - m_lift_tool_z;
+        if (!m_grip_checked && tool_rise >= grip_check_rise) {
+            m_grip_checked = true;
+            if (!RockRisingWithClaw(tool_rise)) {
+                Regrasp(time, "rock did not rise with the claw");
+                return;
+            }
+        }
+
         const double diff = lift_theta2 - m_lift_angle;
         if (std::abs(diff) <= lift_speed * control_dt) {
-            CommandJointAngles(m_place_theta);
+            if (!RockRisingWithClaw(tool_rise)) {
+                Regrasp(time, "rock not in the claw at the top of the lift");
+                return;
+            }
+            // Carry in stages, like the approach: swing round at full lift height first,
+            // then bring the claw in over the bed, then down. See CarryStage.
+            m_carry_stage = CarryStage::SWING;
+            auto swung = m_cmd_theta;  // the top-of-lift pose
+            swung[0] = m_place_theta[0];
+            CommandJointAngles(swung);
             m_phase = Phase::PLACING;
             m_phase_time = time;
+            std::cout << "[LrvArm " + m_log_tag + "] carry stage 0 (swing at lift height) t=" << time << "\n";
             return;
         }
 
@@ -886,6 +1206,49 @@ void LrvArm::Update(double time) {
     }
 
     if (m_phase == Phase::PLACING) {
+        // One joint-space move from the top of the lift to the place pose swung the base
+        // and lowered the arm at the same time, so the claw came down diagonally over a
+        // bed wall. In run_20261022_182328 (t=195.8) the rock clipped the side wall and
+        // the uncapped motors shoved the trailer 30 deg round its hitch; the bed slid out
+        // from under the place target and the rock was dropped onto the wall and rolled
+        // off. Now: swing at lift height, tuck in over the bed with the shoulder still
+        // up, come down to a hover pose above the drop point, then lower slowly onto it.
+        // All but the last stage run at carry_slew_rate; see AdvanceJointCommands.
+        if (m_carry_stage != CarryStage::LOWER) {
+            if (JointCommandError() >= 0.01)
+                return;
+            const double hover_shoulder = m_place_theta[1] + place_hover_lift;
+            switch (m_carry_stage) {
+                case CarryStage::SWING: {
+                    m_carry_stage = CarryStage::TUCK;
+                    // Elbow and wrist to their place values with the shoulder held at
+                    // whichever is higher, lift height or hover height; wrist compensated
+                    // for the extra shoulder so the claw keeps the place attitude.
+                    const double shoulder = std::max(m_cmd_theta[1], hover_shoulder);
+                    CommandJointAngles({m_place_theta[0], shoulder, m_place_theta[2],
+                                        m_place_theta[3] - (shoulder - m_place_theta[1])});
+                    break;
+                }
+                case CarryStage::TUCK:
+                    // Shoulder down to hover height. A pure shoulder rotation, so the claw
+                    // only descends along its arc and never dips below the hover height.
+                    m_carry_stage = CarryStage::HOVER;
+                    CommandJointAngles({m_place_theta[0], hover_shoulder, m_place_theta[2],
+                                        m_place_theta[3] - place_hover_lift});
+                    break;
+                case CarryStage::HOVER:
+                    m_carry_stage = CarryStage::LOWER;
+                    CommandJointAngles(m_place_theta);
+                    m_phase_time = time;  // the release settle/timeout window starts here
+                    break;
+                case CarryStage::LOWER:
+                    break;
+            }
+            std::cout << "[LrvArm " + m_log_tag + "] carry stage " << static_cast<int>(m_carry_stage)
+                      << " t=" << time << "\n";
+            return;
+        }
+
         const double elapsed = time - m_phase_time;
         const double place_err = (GripperCenter() - m_place_target_world).Length();
         const double gripper_speed = ToolSpeed();
@@ -988,7 +1351,8 @@ void LrvArm::Update(double time) {
 
 bool LrvArm::IsBusy() const {
     return m_phase == Phase::APPROACH || m_phase == Phase::SCOOPING || m_phase == Phase::LIFTING || m_phase == Phase::RETRACTING ||
-           m_phase == Phase::PLACING || m_phase == Phase::OPENING || m_phase == Phase::RELEASING || m_phase == Phase::STOWING;
+           m_phase == Phase::PLACING || m_phase == Phase::OPENING || m_phase == Phase::RELEASING || m_phase == Phase::STOWING ||
+           m_phase == Phase::ABORTING;
 }
 
 ArmStatusSnapshot LrvArm::GetStatus() const {
@@ -1008,6 +1372,7 @@ const char* LrvArm::GetPhaseName() const {
         case Phase::STOWING: return "STOWING";
         case Phase::DONE: return "DONE";
         case Phase::FAILED: return "FAILED";
+        case Phase::ABORTING: return "ABORTING";
     }
     return "?";
 }
@@ -1030,7 +1395,7 @@ std::shared_ptr<chrono::ChBodyAuxRef> LrvArm::GetActiveRock() const {
     // Keep the target protected from distance-based collision deactivation until the
     // jaws have opened clear of it.
     if (m_phase == Phase::APPROACH || m_phase == Phase::SCOOPING || m_phase == Phase::LIFTING ||
-        m_phase == Phase::PLACING || m_phase == Phase::OPENING) {
+        m_phase == Phase::PLACING || m_phase == Phase::OPENING || m_phase == Phase::ABORTING) {
         return m_target_rock;
     }
     return nullptr;
@@ -1143,9 +1508,15 @@ void LrvArm::AdvanceJointCommands(double time) {
         // stopping dead. sqrt(2*a*|diff|) is the fastest speed from which the joint can
         // still brake to rest within the distance left, so taking the smaller of the two
         // starts the deceleration at exactly the right moment and cannot overshoot.
-        const bool slow_final_approach = m_phase == Phase::APPROACH && m_bent_arm;
-        const double max_rate = slow_final_approach ? scoop_approach_rate : joint_slew_rate;
-        const double accel_rate = slow_final_approach ? scoop_approach_accel : joint_accel_rate;
+        // Slow for the last few tenths of a radian onto the rock or into the bed; carry
+        // speed while the claw holds the rock; full speed otherwise.
+        const bool slow_final_approach = (m_phase == Phase::APPROACH && m_bent_arm) ||
+                                         (m_phase == Phase::PLACING && m_carry_stage == CarryStage::LOWER);
+        const bool carrying = m_phase == Phase::PLACING && !slow_final_approach;
+        const double max_rate =
+            slow_final_approach ? scoop_approach_rate : (carrying ? carry_slew_rate : joint_slew_rate);
+        const double accel_rate =
+            slow_final_approach ? scoop_approach_accel : (carrying ? carry_accel_rate : joint_accel_rate);
         const double brake_limited = std::sqrt(2.0 * accel_rate * std::abs(diff));
         const double rate_target = std::copysign(std::min(max_rate, brake_limited), diff);
 
@@ -1176,8 +1547,8 @@ void LrvArm::AdvanceJointCommands(double time) {
     m_applied_close_pos += finger_step;
     const double finger_rate = finger_step / dt;
     const double closure_fraction = std::clamp(m_applied_close_pos / finger_close_pos, 0.0, 1.0);
-    const double hinge_angle = (jaw_open_angle + 0.05) * closure_fraction;
-    const double hinge_rate = (jaw_open_angle + 0.05) * finger_rate / finger_close_pos;
+    const double hinge_angle = jaw_closed_travel * closure_fraction;
+    const double hinge_rate = jaw_closed_travel * finger_rate / finger_close_pos;
     m_finger_fn[0]->SetSetpointAndDerivatives(-hinge_angle, -hinge_rate, 0.0);
     m_finger_fn[1]->SetSetpointAndDerivatives(hinge_angle, hinge_rate, 0.0);
 }
@@ -1190,6 +1561,41 @@ void LrvArm::CommandFingerPosition(double close_pos) {
 void LrvArm::OpenGripper() {
     m_close_pos = 0.0;
     CommandFingerPosition(0.0);
+}
+
+void LrvArm::Regrasp(double time, const char* reason) {
+    if (m_grasp_retries >= max_grasp_retries) {
+        std::cout << "[LrvArm " + m_log_tag + "] grip lost t=" << time << " (" << reason << ") after "
+                  << m_grasp_retries << " regrasp(s) -> failing\n";
+        Abort(time, 7);
+        return;
+    }
+    ++m_grasp_retries;
+    std::cout << "[LrvArm " + m_log_tag + "] grip lost t=" << time << " (" << reason << "); regrasp "
+              << m_grasp_retries << " of " << max_grasp_retries << "\n";
+    // Back to the (possibly contact-adjusted) grab pose with the jaws opening; the
+    // APPROACH settle and accept checks run again before the next closure.
+    OpenGripper();
+    CommandJointAngles(m_grab_theta);
+    m_phase = Phase::APPROACH;
+    m_approach_stage = ApproachStage::LOWER;
+    m_bent_arm = true;
+    m_phase_time = time;
+    m_contact_since = -1.0;
+    m_hold_backoff_total = 0.0;
+}
+
+bool LrvArm::RockRisingWithClaw(double tool_rise) const {
+    if (!m_target_rock)
+        return false;
+    // Too little lift to compare heights; fall back to whether anything still holds it.
+    if (tool_rise < grip_check_rise) {
+        const auto contact = GetBucketContactState(
+            m_system, m_end_effector.get(), m_finger_1.get(), m_finger_2.get(), m_target_rock.get());
+        return contact.AnyJaw() || contact.bucket;
+    }
+    const double rock_rise = m_target_rock->GetPos().z() - m_lift_rock_z;
+    return rock_rise >= grip_follow_ratio * tool_rise;
 }
 
 chrono::ChVector3d LrvArm::GripperCenter() const {
@@ -1214,6 +1620,133 @@ void LrvArm::FinishDone() {
     m_status.state = 2;
     m_status.success = true;
     m_status.error_code = 0;
+}
+
+void LrvArm::ClawForceGuard(double time) {
+    // See squeeze_force_limit. Runs every physics step, so it acts within 0.5 ms of a
+    // squeeze instead of at the next 0.1 s control tick.
+    const bool closing = m_phase == Phase::SCOOPING;
+    const bool holding = m_phase == Phase::LIFTING || m_phase == Phase::PLACING;
+    if ((!closing && !holding) || !m_target_rock || m_applied_close_pos <= 0.0)
+        return;
+    auto report = chrono_types::make_shared<ClawContactReport>(m_finger_1.get(), m_finger_2.get(),
+                                                                m_end_effector.get(), m_target_rock.get());
+    m_system->GetContactContainer()->ReportAllContacts(report);
+    const double force = std::max({report->jaw_jaw.max_force, report->jaw_roof.max_force,
+                                   report->rock_jaw_1.max_force, report->rock_jaw_2.max_force});
+    if (closing && force > squeeze_force_limit) {
+        // Hold this step; the SCOOPING tick resumes closing, and this check stops it again
+        // within one step if the force is still too high.
+        m_close_pos = m_applied_close_pos;
+        CommandFingerPosition(m_close_pos);
+        if (time >= m_next_guard_log) {
+            m_next_guard_log = time + 0.5;
+            std::cout << "[LrvArm " + m_log_tag + "] jaw force guard t=" << time << ": " << force << " N > "
+                      << squeeze_force_limit << " N while closing (jaw_closure=" << m_applied_close_pos
+                      << ") -> holding\n";
+        }
+    } else if (holding && force > hold_force_limit && time >= m_next_backoff &&
+               m_hold_backoff_total < hold_backoff_max) {
+        const double step = std::min(hold_backoff_closure, hold_backoff_max - m_hold_backoff_total);
+        m_close_pos = std::max(0.0, m_applied_close_pos - step);
+        CommandFingerPosition(m_close_pos);
+        m_hold_backoff_total += step;
+        m_next_backoff = time + hold_backoff_interval;
+        std::cout << "[LrvArm " + m_log_tag + "] jaw force guard t=" << time << ": " << force << " N > "
+                  << hold_force_limit << " N while holding (" << GetPhaseName() << ") -> eased jaws to "
+                  << m_close_pos << "\n";
+    }
+}
+
+void LrvArm::LogClawContacts(double time) {
+    // Diagnostic only. While the jaws are past claw_log_min_closure, print one line per
+    // claw_log_period of every contact among the jaws, roof and target rock, so a run's
+    // log shows whether the jaws are driven into each other and what pushes on the rock.
+    if (!log_claw_contacts || m_applied_close_pos < claw_log_min_closure * finger_close_pos ||
+        time < m_next_contact_log)
+        return;
+    m_next_contact_log = time + claw_log_period;
+    auto report = chrono_types::make_shared<ClawContactReport>(m_finger_1.get(), m_finger_2.get(),
+                                                                m_end_effector.get(), m_target_rock.get());
+    m_system->GetContactContainer()->ReportAllContacts(report);
+    const auto pair = [](const char* name, const ClawContactReport::Pair& p) {
+        std::ostringstream s;
+        s << name << "=";
+        if (p.count == 0)
+            s << "-";
+        else
+            s << p.count << "x " << std::setprecision(3) << p.max_force << "N pen=" << p.max_penetration * 1000.0
+              << "mm";
+        return s.str();
+    };
+    const double hinge_1 = m_motor_finger_1 ? m_motor_finger_1->GetMotorAngle() : 0.0;
+    const double hinge_2 = m_motor_finger_2 ? m_motor_finger_2->GetMotorAngle() : 0.0;
+    std::cout << "[LrvArm " + m_log_tag + "] claw contacts t=" << time << " phase=" << GetPhaseName()
+              << " closure=" << std::setprecision(3) << m_applied_close_pos / finger_close_pos
+              << " hinge=(" << hinge_1 << "," << hinge_2 << ")"
+
+              << " | " << pair("jaw-jaw", report->jaw_jaw) << " " << pair("jaw-roof", report->jaw_roof)
+              << " | rock: " << pair("jaw1", report->rock_jaw_1) << " " << pair("jaw2", report->rock_jaw_2) << " "
+              << pair("roof", report->rock_roof) << " " << pair("other", report->rock_other)
+              << (report->rock_other.count ? " [" + report->rock_other_top + "]" : "");
+    if (m_target_rock)
+        std::cout << " rock_v=" << m_target_rock->GetPosDt().Length()
+                  << " rock_w=" << m_target_rock->GetAngVelParent().Length();
+    std::cout << std::setprecision(6) << "\n";
+}
+
+std::array<double, 4> LrvArm::StopPose() const {
+    // Where each joint comes to rest if it brakes from its current rate at
+    // joint_accel_rate (the rate ABORTING runs at), so the arm decelerates instead of
+    // being stepped to zero velocity.
+    std::array<double, 4> pose = m_applied_theta;
+    for (size_t i = 0; i < pose.size(); ++i)
+        pose[i] += m_applied_rate[i] * std::abs(m_applied_rate[i]) / (2.0 * joint_accel_rate);
+    return pose;
+}
+
+double LrvArm::JointCommandError() const {
+    double error = 0.0;
+    for (size_t i = 0; i < m_cmd_theta.size(); ++i)
+        error = std::max(error, std::abs(m_cmd_theta[i] - m_applied_theta[i]));
+    return error;
+}
+
+std::array<double, 4> LrvArm::RaisedPose() const {
+    // The LIFTING move: shoulder up to lift_theta2, wrist counter-rotated by the same
+    // amount so the claw keeps its attitude, elbow untouched. It takes the claw straight
+    // up off whatever it is sitting on instead of sweeping it out sideways.
+    const double shoulder = std::max(m_applied_theta[1], lift_theta2);
+    return {m_applied_theta[0], shoulder, m_applied_theta[2], m_applied_theta[3] - (shoulder - m_applied_theta[1])};
+}
+
+void LrvArm::Abort(double time, int error_code) {
+    // Only a claw that may be holding the rock needs to let go first. Earlier phases
+    // leave the rock on the ground with the jaws open.
+    const bool may_hold = m_phase == Phase::SCOOPING || m_phase == Phase::LIFTING || m_phase == Phase::PLACING ||
+                          m_phase == Phase::OPENING;
+    if (!m_target_rock || !may_hold) {
+        FinishFailed(error_code);
+        return;
+    }
+    // While the claw is carrying (LIFTING / PLACING) the arm is moving with the rock in
+    // it, and opening the jaws there throws the rock: run_20261022_224944 let go at
+    // 5.8 m/s mid-swing and the rock skidded across the ground. Brake to a stop first
+    // (StopPose), open once stopped. In the other phases the claw is already still.
+    const bool carrying = m_phase == Phase::LIFTING || m_phase == Phase::PLACING;
+    std::cout << "[LrvArm " + m_log_tag + "] aborting with error_code=" << error_code << " t=" << time
+              << (carrying ? "; stopping the arm, then opening the claw" : "; opening the claw")
+              << " before reporting failure\n";
+    m_abort_wait_stop = carrying;
+    if (carrying)
+        CommandJointAngles(StopPose());
+    else
+        OpenGripper();
+    m_abort_error = error_code;
+    m_phase = Phase::ABORTING;
+    m_phase_time = time;
+    m_contact_since = time;
+    m_abort_folding = false;
 }
 
 void LrvArm::FinishFailed(int error_code) {

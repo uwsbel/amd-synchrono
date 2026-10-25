@@ -913,6 +913,12 @@ void AddCommandLineOptions(ChCLI& cli) {
     cli.AddOption<int>("Simulation", "scm_gpu_min_hits",
                        "Hit-count threshold above which SCM's contact-force GPU backend runs "
                        "(Chrono default 8192; lower it to let smaller footprints qualify)", "8192");
+    // CPU-only hosts. The contact-force backend is on by default, and SCMTerrain::Initialize
+    // creates its GPU context whenever it is on -- even though at our hit counts it never
+    // fires -- so with no CUDA driver every robot rank aborted at start-up with
+    // "SCM GPU FATAL: cudaStreamCreate copy". This turns it off before Initialize.
+    cli.AddOption<bool>("Simulation", "no_scm_gpu",
+                        "Disable SCM's GPU contact-force backend (required on a machine with no GPU driver)");
     cli.AddOption<std::string>("Diagnostics", "solver", "Robot-rank solver: bb, apgd, or default", "bb");
     cli.AddOption<int>("Diagnostics", "solver_iterations", "Max solver iterations for the robot ranks", "100");
     cli.AddOption<std::vector<int>>("VSG", "vsg", "MPI ranks that should open VSG visualization", "-1");
@@ -937,7 +943,13 @@ void AddCommandLineOptions(ChCLI& cli) {
     cli.AddOption<bool>("Diagnostics", "arm_test_manual",
                         "Wait for ROS arm commands instead of automatic arm-test pickups");
     cli.AddOption<bool>("Diagnostics", "arm_test",
-                        "Fixed arm, parked trailer, and two rocks (run without mpirun)");
+                        "Fixed arm, parked trailer, and test rocks (run without mpirun)");
+    cli.AddOption<int>("Diagnostics", "arm_test_rocks", "Number of arm-test rocks", "2");
+    cli.AddOption<int>("Diagnostics", "arm_test_seed", "Arm-test rock layout seed (same seed, same rocks)", "1");
+    cli.AddOption<double>("Diagnostics", "arm_test_scale_min",
+                          "Smallest arm-test rock, relative to the normal rock size", "0.8");
+    cli.AddOption<double>("Diagnostics", "arm_test_scale_max",
+                          "Largest arm-test rock, relative to the normal rock size", "1.1");
     cli.AddOption<int>("Diagnostics", "rocks_per_rank",
                        "Pin every rank's rock line to this many rocks (0 = the default per-rank 2-6)", "0");
     // GLOBAL rock size. Multiplies every harvest and wall rock; the per-variant
@@ -1003,6 +1015,7 @@ int main(int argc, char* argv[]) {
     const std::string sensor_frame_dir = cli.GetAsType<std::string>("sensor_frame_dir");
     const bool scm_raycast_gpu = cli.CheckOption("scm_raycast_gpu");
     const int scm_gpu_min_hits = cli.GetAsType<int>("scm_gpu_min_hits");
+    const bool no_scm_gpu = cli.CheckOption("no_scm_gpu");
     const double terrain_scm_delta = cli.GetAsType<double>("scm_delta");
     const std::string solver_name = cli.GetAsType<std::string>("solver");
     const int solver_iterations = cli.GetAsType<int>("solver_iterations");
@@ -1061,9 +1074,16 @@ int main(int argc, char* argv[]) {
     SetVehicleDataPath(vehicle_data_path);
 
     if (rock_field_config.arm_test)
+    {
+        ArmTestOptions arm_test_options;
+        arm_test_options.rocks = std::max(1, cli.GetAsType<int>("arm_test_rocks"));
+        arm_test_options.seed = static_cast<unsigned>(cli.GetAsType<int>("arm_test_seed"));
+        arm_test_options.scale_min = cli.GetAsType<double>("arm_test_scale_min");
+        arm_test_options.scale_max = cli.GetAsType<double>("arm_test_scale_max");
         return RunArmTestScene(amd_uw_data_path, chrono_data_path, rock_field_config,
                                step_size, end_time, cli.HasValueInVector<int>("vsg", 0),
-                               !cli.CheckOption("arm_test_manual"));
+                               !cli.CheckOption("arm_test_manual"), arm_test_options);
+    }
 
     if (rank == 0) {
         SynLog() << "Chrono version: " << CHRONO_VERSION << "\n";
@@ -1156,6 +1176,11 @@ int main(int argc, char* argv[]) {
     if (needs_terrain) {
     terrain->SetSoilParameters(scm_bekker_kphi, scm_bekker_kc, scm_bekker_n, scm_mohr_cohesion, scm_mohr_friction,
                              scm_janosi_shear, scm_elastic_k, scm_damping_r);
+#ifdef CHRONO_HAS_SCM_GPU
+    // Must precede Initialize, which creates the GPU context if the backend is enabled.
+    if (no_scm_gpu)
+        terrain->SetScmGpuEnabled(false);
+#endif
     terrain->Initialize(amd_uw_data_path + terrain_heightmap_file, terrain_length, terrain_width, terrain_min_height,
                        terrain_max_height, terrain_scm_delta);
     }
@@ -1196,6 +1221,9 @@ int main(int argc, char* argv[]) {
 #ifdef CHRONO_HAS_SCM_GPU
         SynLog() << "SCM ray-cast: HIP GPU backend " << (scm_raycast_gpu ? "ENABLED" : "disabled")
                  << " (--scm_raycast_gpu).\n";
+        if (no_scm_gpu)
+            SynLog() << "SCM contact force: GPU backend DISABLED (--no_scm_gpu); CPU only.\n";
+        else
         SynLog() << "SCM contact force: GPU backend fires above " << scm_gpu_min_hits
                  << " hits/step (--scm_gpu_min_hits).\n";
 #else
