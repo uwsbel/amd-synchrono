@@ -2,6 +2,7 @@
 
 #include <array>
 #include <memory>
+#include <set>
 #include <string>
 #include <vector>
 
@@ -118,6 +119,9 @@ class LrvArm {
     // Diagnostic: log the contacts among the jaws, roof and target rock; see
     // log_claw_contacts in LrvArm.cpp.
     void LogClawContacts(double time);
+    // Diagnostic: log the claw touching anything but its own target rock, in every phase;
+    // see log_claw_other_contacts in LrvArm.cpp.
+    void LogClawOtherContacts(double time);
     // Freezes or eases the jaws when they press too hard; see squeeze_force_limit.
     void ClawForceGuard(double time);
 
@@ -207,6 +211,11 @@ class LrvArm {
     bool m_abort_folding = false;
     bool m_abort_wait_stop = false;
     double m_next_contact_log = 0.0;
+    // LogClawOtherContacts state: partners touching on the previous step, when a
+    // persisting contact may next be logged, and lines spent of the budget.
+    std::set<std::string> m_other_contact_partners;
+    double m_next_other_contact_log = 0.0;
+    int m_other_contact_lines = 0;
     // Force guard state: how far the jaws have been eased open while holding, when they may
     // next be eased, and when the closing guard may next log.
     double m_hold_backoff_total = 0.0;

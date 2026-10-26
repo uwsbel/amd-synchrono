@@ -4,6 +4,7 @@
 #include <cmath>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <set>
 #include <sstream>
@@ -52,6 +53,18 @@ constexpr double jaw_closed_travel = jaw_open_angle - 0.04;
 constexpr bool log_claw_contacts = true;
 constexpr double claw_log_min_closure = 0.5;
 constexpr double claw_log_period = 0.25;
+// Claw-vs-anything-but-its-rock diagnostic (LogClawOtherContacts): runs every step in
+// EVERY phase, IDLE/DONE/FAILED included, because both rover blow-ups (rank 5 t=16.19,
+// rank 2 t=26.18) happened with the arm stowed and the rover driving, and the suspect is
+// the stowed claw pressing on its own trailer. A new partner is logged at once, a
+// persisting one every other_contact_log_period, and anything above
+// other_contact_alarm_force on every step -- a blow-up takes ~25 ms, so the steps
+// leading into it are the ones that matter. other_contact_log_budget caps the lines per
+// arm so a claw parked against something cannot flood a 3000 s log.
+constexpr bool log_claw_other_contacts = true;
+constexpr double other_contact_log_period = 0.25;
+constexpr double other_contact_alarm_force = 1000.0;  // N
+constexpr int other_contact_log_budget = 2000;
 // Inside of the closed claw, effector frame. Both the jaw-to-jaw (Y) and cheek-to-cheek
 // (X) widths are 2 * claw_inner_half, centred on X = claw_center_x. The rocks are
 // 0.19-0.27 m across, and the old 0.26 m pocket left them about 1 cm, so whether the
@@ -344,6 +357,64 @@ class ClawContactReport final : public chrono::ChContactContainer::ReportContact
         if (c == static_cast<const chrono::ChContactable*>(m_roof)) return kRoof;
         if (m_rock && c == static_cast<const chrono::ChContactable*>(m_rock)) return kRock;
         return -1;
+    }
+    const chrono::ChBodyAuxRef* m_jaw_1;
+    const chrono::ChBodyAuxRef* m_jaw_2;
+    const chrono::ChBodyAuxRef* m_roof;
+    const chrono::ChBodyAuxRef* m_rock;
+};
+
+// Diagnostic: every contact between a claw part (jaw 1, jaw 2, the end effector's roof)
+// and anything that is NOT a claw part or the target rock -- the trailer bed and gate,
+// other rocks, the other machine. Grouped by partner name. Logged by LogClawOtherContacts.
+class ClawOtherContactReport final : public chrono::ChContactContainer::ReportContactCallback {
+  public:
+    struct Partner {
+        int count = 0;
+        double max_force = 0.0;        // N
+        double max_penetration = 0.0;  // m
+        std::set<std::string> claw_parts;
+    };
+
+    ClawOtherContactReport(const chrono::ChBodyAuxRef* jaw_1, const chrono::ChBodyAuxRef* jaw_2,
+                           const chrono::ChBodyAuxRef* roof, const chrono::ChBodyAuxRef* rock)
+        : m_jaw_1(jaw_1), m_jaw_2(jaw_2), m_roof(roof), m_rock(rock) {}
+
+    bool OnReportContact(const chrono::ChVector3d&,
+                         const chrono::ChVector3d&,
+                         const chrono::ChMatrix33<>&,
+                         double distance,
+                         double,
+                         const chrono::ChVector3d& reaction_force,
+                         const chrono::ChVector3d&,
+                         chrono::ChContactable* contact_a,
+                         chrono::ChContactable* contact_b,
+                         int) override {
+        const char* part_a = ClawPart(contact_a);
+        const char* part_b = ClawPart(contact_b);
+        // Exactly one side must be the claw; claw-claw is LogClawContacts' business.
+        if ((part_a == nullptr) == (part_b == nullptr))
+            return true;
+        auto* other = part_a ? contact_b : contact_a;
+        if (m_rock && other == static_cast<const chrono::ChContactable*>(m_rock))
+            return true;
+        auto* item = other ? other->GetPhysicsItem() : nullptr;
+        auto& p = partners[item && !item->GetName().empty() ? item->GetName() : "<unnamed>"];
+        ++p.count;
+        p.max_force = std::max(p.max_force, reaction_force.Length());
+        p.max_penetration = std::max(p.max_penetration, -distance);
+        p.claw_parts.insert(part_a ? part_a : part_b);
+        return true;
+    }
+
+    std::map<std::string, Partner> partners;
+
+  private:
+    const char* ClawPart(const chrono::ChContactable* c) const {
+        if (c == static_cast<const chrono::ChContactable*>(m_jaw_1)) return "jaw1";
+        if (c == static_cast<const chrono::ChContactable*>(m_jaw_2)) return "jaw2";
+        if (c == static_cast<const chrono::ChContactable*>(m_roof)) return "roof";
+        return nullptr;
     }
     const chrono::ChBodyAuxRef* m_jaw_1;
     const chrono::ChBodyAuxRef* m_jaw_2;
@@ -892,6 +963,8 @@ void LrvArm::Update(double time) {
     // travelling to the stow pose at that moment -- stopping the slew there would
     // freeze it mid-swing and leave the motors holding a pose they never reached.
     AdvanceJointCommands(time);
+    // Also before the early-out: see log_claw_other_contacts.
+    LogClawOtherContacts(time);
 
     if (m_phase == Phase::IDLE || m_phase == Phase::DONE || m_phase == Phase::FAILED)
         return;
@@ -1692,6 +1765,54 @@ void LrvArm::LogClawContacts(double time) {
     if (m_target_rock)
         std::cout << " rock_v=" << m_target_rock->GetPosDt().Length()
                   << " rock_w=" << m_target_rock->GetAngVelParent().Length();
+    std::cout << std::setprecision(6) << "\n";
+}
+
+void LrvArm::LogClawOtherContacts(double time) {
+    if (!log_claw_other_contacts || !m_system || !m_end_effector || !m_finger_1 || !m_finger_2 ||
+        m_other_contact_lines >= other_contact_log_budget)
+        return;
+    auto report = chrono_types::make_shared<ClawOtherContactReport>(m_finger_1.get(), m_finger_2.get(),
+                                                                     m_end_effector.get(), m_target_rock.get());
+    m_system->GetContactContainer()->ReportAllContacts(report);
+
+    std::set<std::string> now;
+    bool onset = false;
+    double max_force = 0.0;
+    for (const auto& [name, p] : report->partners) {
+        now.insert(name);
+        onset = onset || !m_other_contact_partners.count(name);
+        max_force = std::max(max_force, p.max_force);
+    }
+    // A partner appearing or dropping away; `onset` is the appearing half of it.
+    const bool changed = now != m_other_contact_partners;
+    m_other_contact_partners = now;
+    const bool alarm = max_force > other_contact_alarm_force;
+    const bool periodic = !now.empty() && time >= m_next_other_contact_log;
+    if (!changed && !alarm && !periodic)
+        return;
+    m_next_other_contact_log = time + other_contact_log_period;
+    ++m_other_contact_lines;
+
+    std::cout << "[LrvArm " + m_log_tag + "] claw-other contacts" << (alarm ? " !!" : "") << " t=" << time
+              << " phase=" << GetPhaseName() << (onset ? " (new)" : (changed ? " (changed)" : "")) << " |";
+    if (now.empty())
+        std::cout << " none";
+    for (const auto& [name, p] : report->partners) {
+        std::cout << " " << name << "=" << p.count << "x " << std::setprecision(4) << p.max_force
+                  << "N pen=" << p.max_penetration * 1000.0 << "mm [";
+        const char* separator = "";
+        for (const auto& part : p.claw_parts) {
+            std::cout << separator << part;
+            separator = ",";
+        }
+        std::cout << "]";
+    }
+    if (m_chassis_body)
+        std::cout << " chassis_v=" << m_chassis_body->GetPosDt().Length()
+                  << " chassis_w=" << m_chassis_body->GetAngVelParent().Length();
+    if (m_other_contact_lines == other_contact_log_budget)
+        std::cout << " (log budget spent; no more claw-other lines from this arm)";
     std::cout << std::setprecision(6) << "\n";
 }
 
