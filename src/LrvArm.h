@@ -82,6 +82,10 @@ class LrvArm {
     void SetFingerClosure(double close_pos);
     ArmActuatorSnapshot GetActuatorSnapshot() const;
     std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> GetBodies() const;
+    // Put the claw's collision bodies (end effector roof, both jaws) in their own collision
+    // family, so the owner can mask that family out of its own bodies. The rest of the arm
+    // has no collision shapes.
+    void SetClawCollisionFamily(int family);
 
     // Privileged target currently being approached or carried by bucket contact.
     // It remains dynamic and collidable throughout the pick-and-place operation.
@@ -146,6 +150,8 @@ class LrvArm {
     // fall clear (Phase::ABORTING) before reporting -- see abort_clear_time.
     void Abort(double time, int error_code);
     void FinishFailed(int error_code);
+    // Raise, fold and stow the arm, THEN FinishFailed; see the definition.
+    void FailAfterStow(double time, int error_code);
 
     chrono::ChSystem* m_system;
     std::shared_ptr<chrono::ChBody> m_chassis_body;
@@ -221,6 +227,11 @@ class LrvArm {
     double m_hold_backoff_total = 0.0;
     double m_next_backoff = 0.0;
     double m_next_guard_log = 0.0;
+    // FailAfterStow state: a failure is pending until the stow completes, the arm is still
+    // in its straight-up raise, and the error code to report.
+    bool m_fail_after_stow = false;
+    bool m_fail_raising = false;
+    int m_fail_error = 0;
     ApproachStage m_approach_stage = ApproachStage::RAISE;
     CarryStage m_carry_stage = CarryStage::SWING;
     bool m_bent_arm = false;

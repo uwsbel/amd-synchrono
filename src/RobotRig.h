@@ -127,7 +127,12 @@ class RobotRig {
     void UpdateRockCollisionActivation();
     // Freeze rocks that have been dumped and come to rest, so they stop creeping away
     // from the pile. They stay frozen: see the comment above GetDeliveredRocks.
-    void UpdateDumpedRockFreeze(double time);
+    void UpdateDumpedRockFreeze(double time, chrono::vehicle::ChTerrain& terrain);
+    // Where to move a crowded settled rock before it is frozen; see dumped_rock_min_gap in
+    // RobotRig.cpp. The move itself is a slide, run by UpdateRockSlides.
+    bool FindRespaceTarget(const std::shared_ptr<chrono::ChBodyAuxRef>& rock, chrono::ChVector3d& target) const;
+    void UpdateRockSlides(double time, chrono::vehicle::ChTerrain& terrain);
+    void FreezeDeliveredRock(const std::shared_ptr<chrono::ChBodyAuxRef>& rock, double time);
     // Watches each trailer wheel for the two things that can launch one wheel out
     // of nowhere: a discontinuous terrain-height query under it, and a tire
     // vertical force far above its own settled load. See the definition.
@@ -220,6 +225,20 @@ class RobotRig {
     // them it has already consumed.
     std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> m_delivered_rocks;
     std::map<const chrono::ChBody*, double> m_rock_still_since;
+    // Centre of the last dump's pile, set in ReportDumpOutcome; see FindRespaceTarget.
+    chrono::ChVector3d m_dump_pile_center = chrono::VNULL;
+    // Respaced rocks on their way to a clear spot. Fixed with collision off for the slide;
+    // target_box is where the rock will sit, so another rock does not pick the same spot.
+    struct RockSlide {
+        std::shared_ptr<chrono::ChBodyAuxRef> rock;
+        chrono::ChVector3d from;
+        chrono::ChVector3d to;
+        double start = 0.0;
+        double duration = 0.0;
+        double ground_offset = 0.0;
+        chrono::ChAABB target_box;
+    };
+    std::vector<RockSlide> m_sliding_rocks;
     std::vector<bool> m_wheel_sunk;
     int m_sink_reports = 0;
     double m_stuck_since = -1.0;

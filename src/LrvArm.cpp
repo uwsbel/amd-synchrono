@@ -14,6 +14,7 @@
 #include "chrono/assets/ChVisualShapeModelFile.h"
 #include "chrono/assets/ChVisualShapeBox.h"
 #include "chrono/assets/ChVisualShapeTriangleMesh.h"
+#include "chrono/collision/ChCollisionModel.h"
 #include "chrono/collision/ChCollisionShapeBox.h"
 #include "chrono/core/ChFrame.h"
 #include "chrono/core/ChMatrix33.h"
@@ -107,6 +108,13 @@ constexpr double min_cradle_closure = 0.65 * finger_close_pos;
 // hold_backoff_interval and hold_backoff_max (~0.05 rad) in all, so the rock is not dropped.
 constexpr double squeeze_force_limit = 300.0;
 constexpr double hold_force_limit = 500.0;
+// The guard above only sees the TARGET rock. In the first run with the claw-other log
+// (rank 2, t=384-388.8) builder_2's jaw1 and roof closed on a NEIGHBOUR rock lying 0.4 m from the
+// target: 1-2 kN for 0.4 s, then 8 kN, 44 kN, 719 kN in three steps and a NaN rank. So
+// while closing, any claw contact with something other than the target past
+// other_squeeze_force_limit abandons this closure (Regrasp: open, re-approach, and fail
+// the pick once the retries are spent). Ordinary brushes during a scoop stay at 50-460 N.
+constexpr double other_squeeze_force_limit = 1000.0;
 constexpr double hold_backoff_closure = 0.0011;
 constexpr double hold_backoff_max = 0.0055;
 constexpr double hold_backoff_interval = 0.05;
@@ -905,6 +913,8 @@ bool LrvArm::StartPickPlace(double command_seq,
     m_grip_checked = false;
     m_grasp_retries = 0;
     m_bent_arm = false;
+    m_fail_after_stow = false;
+    m_fail_raising = false;
 
     // Python is the sole IK authority: both the grab and place poses must arrive
     // in the arm_cmd. The C++ IK and closed-loop reach correction have been
@@ -1005,12 +1015,13 @@ void LrvArm::Update(double time) {
             std::cout << "[LrvArm " + m_log_tag + "] ABORTING->FAILED t=" << time << " error_code=" << m_abort_error
                       << (clear ? " (rock at rest, clear of the claw)" : " (timeout, rock may still touch the claw)")
                       << "\n";
-            FinishFailed(m_abort_error);
+            FailAfterStow(time, m_abort_error);
         }
         return;
     }
 
-    if (time - m_start_time > total_timeout) {
+    // Not while a failed pick is stowing: Abort from there would restart the stow forever.
+    if (!m_fail_after_stow && time - m_start_time > total_timeout) {
         Abort(time, 4);
         return;
     }
@@ -1124,7 +1135,7 @@ void LrvArm::Update(double time) {
             std::cout << "[LrvArm " + m_log_tag + "] approach did not settle after " << elapsed
                       << " s: joint_error=" << joint_pose_error << " rad max_joint_rate=" << max_joint_rate
                       << " rad/s tool_speed=" << tool_speed << " m/s -> failing\n";
-            FinishFailed(2);
+            FailAfterStow(time, 2);
             return;
         }
 
@@ -1138,7 +1149,7 @@ void LrvArm::Update(double time) {
         if (err > divergence_abort * m_geometry_scale) {
             std::cout << "[LrvArm " + m_log_tag + "] grab pose diverged err=" << err << " (limit "
                       << divergence_abort * m_geometry_scale << ") -> failing\n";
-            FinishFailed(2);
+            FailAfterStow(time, 2);
             return;
         }
 
@@ -1147,7 +1158,7 @@ void LrvArm::Update(double time) {
         if (err > grab_accept_dist * m_geometry_scale) {
             std::cout << "[LrvArm " + m_log_tag + "] settled grab pose missed target: err=" << err
                       << " m (accept " << grab_accept_dist * m_geometry_scale << " m) -> failing\n";
-            FinishFailed(2);
+            FailAfterStow(time, 2);
             return;
         }
 
@@ -1405,6 +1416,16 @@ void LrvArm::Update(double time) {
     }
 
     if (m_phase == Phase::RETRACTING) {
+        // A failed pick raises straight up first (see FailAfterStow), then joins the
+        // normal fold from the raised pose.
+        if (m_fail_raising) {
+            if (JointCommandError() >= 0.01 && time - m_phase_time < retract_timeout)
+                return;
+            m_fail_raising = false;
+            CommandJointAngles({m_applied_theta[0], m_applied_theta[1], stow_theta[2], stow_theta[3]});
+            m_phase_time = time;
+            return;
+        }
         const bool folded = std::abs(m_applied_theta[2] - stow_theta[2]) < retract_tol
                             && std::abs(m_applied_theta[3] - stow_theta[3]) < retract_tol;
         if (folded || time - m_phase_time > retract_timeout) {
@@ -1418,7 +1439,14 @@ void LrvArm::Update(double time) {
     }
 
     if (m_phase == Phase::STOWING && time - m_phase_time > stow_hold_time) {
-        FinishDone();
+        if (m_fail_after_stow) {
+            m_fail_after_stow = false;
+            std::cout << "[LrvArm " + m_log_tag + "] stowed after failed pick t=" << time
+                      << "; reporting error_code=" << m_fail_error << "\n";
+            FinishFailed(m_fail_error);
+        } else {
+            FinishDone();
+        }
     }
 }
 
@@ -1499,6 +1527,13 @@ ArmActuatorSnapshot LrvArm::GetActuatorSnapshot() const {
         finger_close_pos * (1.0 - std::abs(m_motor_finger_2->GetMotorAngle()) / jaw_open_angle)};
     snapshot.end_effector_position = m_end_effector->GetPos();
     return snapshot;
+}
+
+void LrvArm::SetClawCollisionFamily(int family) {
+    for (const auto& body : {m_end_effector, m_finger_1, m_finger_2}) {
+        if (body && body->GetCollisionModel())
+            body->GetCollisionModel()->SetFamily(family);
+    }
 }
 
 std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> LrvArm::GetBodies() const {
@@ -1707,6 +1742,27 @@ void LrvArm::ClawForceGuard(double time) {
     m_system->GetContactContainer()->ReportAllContacts(report);
     const double force = std::max({report->jaw_jaw.max_force, report->jaw_roof.max_force,
                                    report->rock_jaw_1.max_force, report->rock_jaw_2.max_force});
+    if (closing) {
+        // See other_squeeze_force_limit.
+        auto others = chrono_types::make_shared<ClawOtherContactReport>(m_finger_1.get(), m_finger_2.get(),
+                                                                         m_end_effector.get(), m_target_rock.get());
+        m_system->GetContactContainer()->ReportAllContacts(others);
+        std::string worst;
+        double worst_force = 0.0;
+        for (const auto& [name, p] : others->partners) {
+            if (p.max_force > worst_force) {
+                worst_force = p.max_force;
+                worst = name;
+            }
+        }
+        if (worst_force > other_squeeze_force_limit) {
+            std::ostringstream reason;
+            reason << "claw squeezing " << worst << " at " << worst_force << " N > " << other_squeeze_force_limit
+                   << " N";
+            Regrasp(time, reason.str().c_str());
+            return;
+        }
+    }
     if (closing && force > squeeze_force_limit) {
         // Hold this step; the SCOOPING tick resumes closing, and this check stops it again
         // within one step if the force is still too high.
@@ -1847,7 +1903,7 @@ void LrvArm::Abort(double time, int error_code) {
     const bool may_hold = m_phase == Phase::SCOOPING || m_phase == Phase::LIFTING || m_phase == Phase::PLACING ||
                           m_phase == Phase::OPENING;
     if (!m_target_rock || !may_hold) {
-        FinishFailed(error_code);
+        FailAfterStow(time, error_code);
         return;
     }
     // While the claw is carrying (LIFTING / PLACING) the arm is moving with the rock in
@@ -1868,6 +1924,26 @@ void LrvArm::Abort(double time, int error_code) {
     m_phase_time = time;
     m_contact_since = time;
     m_abort_folding = false;
+}
+
+// A pick that fails after the arm has moved must not leave it there. FinishFailed only
+// opens the jaws, and the motors then hold whatever pose the arm was in: rank 5 of
+// run_20261026_055749 failed at t=250 with the claw down beside its own rear-left tyre,
+// and the rover drove the remaining 950 s with it hanging between wheel and trailer while
+// the trailer jackknifed to 83 deg. So: raise straight up off whatever the claw is on
+// (RaisedPose -- folding the elbow from a grab pose sweeps the claw outward, see the
+// APPROACH stages), then the normal fold-then-swing stow, and only then report the
+// failure. Status stays busy until it does, so nothing drives off with the arm out.
+void LrvArm::FailAfterStow(double time, int error_code) {
+    std::cout << "[LrvArm " + m_log_tag + "] pick failed with error_code=" << error_code << " t=" << time
+              << "; raising and stowing the arm before reporting it\n";
+    OpenGripper();
+    m_fail_after_stow = true;
+    m_fail_raising = true;
+    m_fail_error = error_code;
+    CommandJointAngles(RaisedPose());
+    m_phase = Phase::RETRACTING;
+    m_phase_time = time;
 }
 
 void LrvArm::FinishFailed(int error_code) {

@@ -6,6 +6,7 @@
 #include <set>
 
 #include "chrono/assets/ChVisualShapeBox.h"
+#include "chrono/collision/ChCollisionModel.h"
 #include "chrono/collision/ChCollisionShapeBox.h"
 #include "chrono/core/ChFrame.h"
 #include "chrono/core/ChTypes.h"
@@ -52,6 +53,28 @@ constexpr int divergence_max_reports = 6;
 // Dumped-rock freeze. See RobotRig::UpdateDumpedRockFreeze.
 constexpr double dumped_rock_settle_speed = 0.05;   // m/s below which it counts as at rest
 constexpr double dumped_rock_settle_dwell = 1.0;    // s it must stay there before freezing
+// Dumped-rock spacing, applied at the freeze. A dump leaves the load in a heap 0.3-0.7 m
+// apart, and the builder's open claw (~0.8 m across the jaws) then closes on a neighbour
+// as well as its target: 1-2 kN on the neighbour for 0.4 s, then 719 kN and a dead rank
+// (rank 2, t=388.8). So a settled rock with any other collidable body -- rock, builder
+// hull, track, trailer -- within dumped_rock_min_gap (footprint to footprint, in plan) is
+// moved to the nearest clear spot before it is frozen, searching rings dumped_rock_shift_step
+// apart out to dumped_rock_max_shift and, on each ring, preferring the spot nearest the
+// pile's centre so the load stays inside the builder's 2-5 m reach. No clear spot: frozen
+// where it lies, and said so.
+constexpr double dumped_rock_min_gap = 0.5;         // m
+constexpr double dumped_rock_shift_step = 0.25;     // m
+constexpr double dumped_rock_max_shift = 2.0;       // m
+constexpr int dumped_rock_shift_angles = 16;
+// Only bodies within this height band of the rock count as in its way: the builder's
+// claw hovering over the pile is not.
+constexpr double dumped_rock_z_band = 0.5;          // m
+// A collidable body this wide in plan is ground or scenery, not a neighbour.
+constexpr double dumped_rock_ignore_extent = 20.0;  // m
+// The move to the clear spot is a slide along the ground, not a jump: this speed, but no
+// quicker than dumped_rock_slide_min_time, eased in and out.
+constexpr double dumped_rock_slide_speed = 1.0;     // m/s
+constexpr double dumped_rock_slide_min_time = 0.5;  // s
 
 bool IsFinite(const chrono::ChVector3d& v) {
     return std::isfinite(v.x()) && std::isfinite(v.y()) && std::isfinite(v.z());
@@ -397,6 +420,32 @@ void RobotRig::InitializeArm(const std::string& amd_uw_data_path) {
     const auto chassis = m_vehicle->GetChassisBody();
     const chrono::ChVector3d mount_pos = chassis->GetPos() + chassis->GetRot().Rotate(mount_offset);
     m_arm = std::make_unique<LrvArm>(GetSystem(), chassis, amd_uw_data_path, mount_pos, chassis->GetRot());
+
+    // The claw must not collide with its own trailer. Rocks still do, so placing and
+    // dumping are unchanged; only the claw passes through the bed and gate. The arm joints
+    // are rigid position motors, so a claw pressed on the trailer closes a stiff loop
+    // chassis -> arm -> contact -> trailer -> hitch -> chassis: the claw-other log caught
+    // jaw1 driving 1-3.7 kN, 5 mm deep into the tailgate while retracting (rank 2,
+    // t=376.0), and both unexplained rover blow-ups (t=16.19, t=26.18) were with the arm
+    // stowed and the trailer articulating. Only bed and gate have collision shapes; the
+    // Polaris chassis has none. Families 0-6 are Chrono::Vehicle's (VehicleCollisionFamily:
+    // chassis, tire, wheel, idler, track wheel, roller, shoe -- the M113 shares this system).
+    constexpr int rover_claw_family = 10;
+    m_arm->SetClawCollisionFamily(rover_claw_family);
+    std::vector<std::shared_ptr<chrono::ChBody>> own_bodies = {m_trailer_bed, m_trailer_tailgate};
+    // And its own tyres, tractor and trailer: a rigid tyre's collision shape sits on the
+    // wheel's spindle body (ChRigidTire). run_20261026_055749 had the claw down beside the
+    // tractor's rear-left tyre on four ranks, for up to 950 s on rank 5.
+    for (const auto& axle : m_vehicle->GetAxles())
+        for (const auto& wheel : axle->GetWheels())
+            own_bodies.push_back(wheel->GetSpindle());
+    for (const auto& axle : m_trailer->GetAxles())
+        for (const auto& wheel : axle->GetWheels())
+            own_bodies.push_back(wheel->GetSpindle());
+    for (const auto& body : own_bodies) {
+        if (body && body->GetCollisionModel())
+            body->GetCollisionModel()->DisallowCollisionsWith(rover_claw_family);
+    }
 }
 
 void RobotRig::ReseatRig(chrono::vehicle::ChTerrain& terrain,
@@ -837,10 +886,18 @@ void RobotRig::ReportDumpOutcome(double time) {
     // builder is meant to work from. Rocks look still at the START of the demo only
     // because Chrono has put them to sleep and nothing has disturbed them -- that is
     // not a freeze, and it does not survive being tipped out of a bed.
+    chrono::ChVector3d pile_sum = chrono::VNULL;
+    int pile_count = 0;
     for (const auto& rock : m_carried_rocks) {
-        if (!RockIsInBed(rock))
+        if (!RockIsInBed(rock)) {
             m_settling_rocks.push_back(rock);
+            pile_sum += rock->GetPos();
+            ++pile_count;
+        }
     }
+    // Where the respacing in UpdateDumpedRockFreeze pulls toward.
+    if (pile_count > 0)
+        m_dump_pile_center = pile_sum / pile_count;
     m_carried_rocks.clear();
 }
 
@@ -850,7 +907,7 @@ void RobotRig::ReportDumpOutcome(double time) {
 // ON, so the rock is a solid object that simply cannot be moved by gravity, soil,
 // or a passing wheel. The freeze waits for the rock to come to rest first --
 // freezing mid-roll would leave it hanging at whatever angle it happened to be at.
-void RobotRig::UpdateDumpedRockFreeze(double time) {
+void RobotRig::UpdateDumpedRockFreeze(double time, chrono::vehicle::ChTerrain& terrain) {
     for (auto it = m_settling_rocks.begin(); it != m_settling_rocks.end();) {
         const auto& rock = *it;
         if (!rock || rock->IsFixed()) {
@@ -878,15 +935,138 @@ void RobotRig::UpdateDumpedRockFreeze(double time) {
             continue;
         }
 
-        rock->SetFixed(true);
-        rock->EnableCollision(true);
-        const auto p = rock->GetPos();
-        std::cout << "[RobotRig] rank " << m_rank << " delivered rock FROZEN at t=" << time << " at (" << p.x()
-                  << ", " << p.y() << ", " << p.z() << "); it stays put until the builder's gripper takes it\n";
-        m_delivered_rocks.push_back(rock);
         m_rock_still_since.erase(rock.get());
+        chrono::ChVector3d target;
+        if (FindRespaceTarget(rock, target)) {
+            // Fixed so nothing pushes it, collision off so it passes cleanly over whatever
+            // it is sliding away from; UpdateRockSlides moves it and freezes it on arrival.
+            const chrono::ChVector3d from = rock->GetPos();
+            RockSlide slide;
+            slide.rock = rock;
+            slide.from = from;
+            slide.to = target;
+            slide.start = time;
+            slide.duration = std::max(dumped_rock_slide_min_time,
+                                      std::hypot(target.x() - from.x(), target.y() - from.y()) / dumped_rock_slide_speed);
+            slide.ground_offset = from.z() - terrain.GetHeight(chrono::ChVector3d(from.x(), from.y(), m_height_probe_z));
+            const chrono::ChAABB box = rock->GetTotalAABB();
+            const chrono::ChVector3d shift(target.x() - from.x(), target.y() - from.y(), 0.0);
+            slide.target_box = chrono::ChAABB(box.min + shift, box.max + shift);
+            rock->SetFixed(true);
+            rock->EnableCollision(false);
+            rock->SetPosDt(chrono::VNULL);
+            rock->SetAngVelParent(chrono::VNULL);
+            m_sliding_rocks.push_back(slide);
+        } else {
+            FreezeDeliveredRock(rock, time);
+        }
         it = m_settling_rocks.erase(it);
     }
+    UpdateRockSlides(time, terrain);
+}
+
+void RobotRig::FreezeDeliveredRock(const std::shared_ptr<chrono::ChBodyAuxRef>& rock, double time) {
+    rock->SetFixed(true);
+    rock->EnableCollision(true);
+    const auto p = rock->GetPos();
+    std::cout << "[RobotRig] rank " << m_rank << " delivered rock FROZEN at t=" << time << " at (" << p.x() << ", "
+              << p.y() << ", " << p.z() << "); it stays put until the builder's gripper takes it\n";
+    m_delivered_rocks.push_back(rock);
+}
+
+// Slides each respaced rock along the ground to its clear spot, eased in and out, then
+// freezes it there and only then offers it to the builder.
+void RobotRig::UpdateRockSlides(double time, chrono::vehicle::ChTerrain& terrain) {
+    for (auto it = m_sliding_rocks.begin(); it != m_sliding_rocks.end();) {
+        const auto& slide = *it;
+        const double s = std::clamp((time - slide.start) / slide.duration, 0.0, 1.0);
+        const double e = s * s * (3.0 - 2.0 * s);
+        const double x = slide.from.x() + e * (slide.to.x() - slide.from.x());
+        const double y = slide.from.y() + e * (slide.to.y() - slide.from.y());
+        const double z = terrain.GetHeight(chrono::ChVector3d(x, y, m_height_probe_z)) + slide.ground_offset;
+        slide.rock->SetPos(chrono::ChVector3d(x, y, z));
+        if (s < 1.0) {
+            ++it;
+            continue;
+        }
+        std::cout << "[RobotRig] rank " << m_rank << " delivered rock RESPACED: slid "
+                  << std::hypot(slide.to.x() - slide.from.x(), slide.to.y() - slide.from.y()) << " m from ("
+                  << slide.from.x() << ", " << slide.from.y() << ") in " << slide.duration << " s\n";
+        FreezeDeliveredRock(slide.rock, time);
+        it = m_sliding_rocks.erase(it);
+    }
+}
+
+// See dumped_rock_min_gap. True, with `target` set, when the rock is crowded and a clear
+// spot was found; false to freeze it where it is.
+bool RobotRig::FindRespaceTarget(const std::shared_ptr<chrono::ChBodyAuxRef>& rock, chrono::ChVector3d& target) const {
+    const chrono::ChAABB box = rock->GetTotalAABB();
+    if (box.min.x() > box.max.x())
+        return false;  // no collision geometry processed yet
+
+    // Plan-view gap between two boxes, the first shifted by (dx, dy). 0 when they overlap.
+    const auto gap = [&](const chrono::ChAABB& other, double dx, double dy) {
+        if (other.min.z() > box.max.z() + dumped_rock_z_band || other.max.z() < box.min.z() - dumped_rock_z_band)
+            return std::numeric_limits<double>::infinity();
+        const double gx = std::max({0.0, other.min.x() - (box.max.x() + dx), (box.min.x() + dx) - other.max.x()});
+        const double gy = std::max({0.0, other.min.y() - (box.max.y() + dy), (box.min.y() + dy) - other.max.y()});
+        return std::hypot(gx, gy);
+    };
+
+    // Gap from `box` shifted by (dx, dy) to the nearest collidable body in its height band,
+    // and to the spots rocks already sliding are headed for (their collision is off).
+    const auto clearance = [&](double dx, double dy) {
+        double nearest = std::numeric_limits<double>::infinity();
+        for (const auto& body : GetSystem()->GetBodies()) {
+            if (body.get() == rock.get() || !body->IsCollisionEnabled())
+                continue;
+            const chrono::ChAABB other = body->GetTotalAABB();
+            if (other.min.x() > other.max.x())
+                continue;
+            if (other.max.x() - other.min.x() > dumped_rock_ignore_extent ||
+                other.max.y() - other.min.y() > dumped_rock_ignore_extent)
+                continue;
+            nearest = std::min(nearest, gap(other, dx, dy));
+        }
+        for (const auto& slide : m_sliding_rocks)
+            nearest = std::min(nearest, gap(slide.target_box, dx, dy));
+        return nearest;
+    };
+
+    const double here = clearance(0.0, 0.0);
+    if (here >= dumped_rock_min_gap)
+        return false;
+
+    const chrono::ChVector3d p0 = rock->GetPos();
+    bool found = false;
+    double best_dx = 0.0, best_dy = 0.0;
+    for (double r = dumped_rock_shift_step; r <= dumped_rock_max_shift + 1e-9 && !found; r += dumped_rock_shift_step) {
+        double best_to_center = std::numeric_limits<double>::infinity();
+        for (int k = 0; k < dumped_rock_shift_angles; ++k) {
+            const double a = chrono::CH_2PI * k / dumped_rock_shift_angles;
+            const double dx = r * std::cos(a), dy = r * std::sin(a);
+            if (clearance(dx, dy) < dumped_rock_min_gap)
+                continue;
+            const double to_center = std::hypot(p0.x() + dx - m_dump_pile_center.x(), p0.y() + dy - m_dump_pile_center.y());
+            if (to_center < best_to_center) {
+                best_to_center = to_center;
+                best_dx = dx;
+                best_dy = dy;
+                found = true;
+            }
+        }
+    }
+    if (!found) {
+        std::cout << "[RobotRig] rank " << m_rank << " delivered rock at (" << p0.x() << ", " << p0.y()
+                  << ") has a neighbour " << here << " m away and no clear spot within " << dumped_rock_max_shift
+                  << " m; freezing it where it lies\n";
+        return false;
+    }
+    target = chrono::ChVector3d(p0.x() + best_dx, p0.y() + best_dy, p0.z());
+    std::cout << "[RobotRig] rank " << m_rank << " delivered rock RESPACING: neighbour " << here << " m away (< "
+              << dumped_rock_min_gap << " m), sliding " << std::hypot(best_dx, best_dy) << " m from (" << p0.x() << ", "
+              << p0.y() << ") to (" << target.x() << ", " << target.y() << ")\n";
+    return true;
 }
 
 // A delivered rock is FEEDSTOCK, and feedstock stays where it was put.
@@ -1042,7 +1222,7 @@ void RobotRig::Synchronize(double time, chrono::vehicle::ChTerrain& terrain) {
     // must say so. Everything below this line silently no-ops on NaN.
     CheckDivergence(time);
     UpdateRockCollisionActivation();
-    UpdateDumpedRockFreeze(time);
+    UpdateDumpedRockFreeze(time, terrain);
     CheckWheelSinkage(time, terrain);
     CheckStuck(time, terrain);
     CheckTrailerWheelAnomalies(time, terrain);
