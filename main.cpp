@@ -32,7 +32,17 @@
 #include "chrono/solver/ChSolverBB.h"
 #include "chrono/timestepper/ChTimestepper.h"
 
+#include "chrono_vehicle/ChConfigVehicle.h"
 #include "chrono_vehicle/ChVehicleDataPath.h"
+
+// AMD-UW needs single-precision, tiled SCM storage. The linked Chrono branch (with
+// scm-fp32-and-index-overflow merged) builds it unconditionally and defines no
+// CHRONO_SCM_USE_* macros, so there is nothing to check here. Reject only an explicit
+// double-precision build.
+#if defined(CHRONO_SCM_USE_DOUBLE)
+    #error "AMD-UW requires single-precision SCM storage (CH_VEHICLE_SCM_USE_DOUBLE=OFF)"
+#endif
+
 #include <unordered_set>
 
 #include "chrono_vehicle/terrain/SCMTerrain.h"
@@ -90,6 +100,12 @@ double settle_time = 1.0;
 double motion_log_rate = 0.0;
 // Sim-time period of the rank-local performance probe (0 disables it).
 double perf_log_period = 0.0;
+
+// Per-phase profiling of the SCM GPU ray cast, exported by Chrono_vehicle when it is built with the
+// SCM GPU backend. Weak, so a build without that backend links and simply skips the block.
+extern "C" void scm_raycast_prof_read(double* out, int n) __attribute__((weak));
+// Steps counted into the accumulators above since the last perf line, to turn them into a mean.
+int perf_scm_rc_steps = 0;
 // Pose-capture rate for --record_dir. 60 Hz because the output is meant to be re-rendered
 // as animation; anything below the target frame rate has to be interpolated, and rocks
 // tipping out of a bed do not interpolate well.
@@ -887,7 +903,7 @@ void AddCommandLineOptions(ChCLI& cli) {
     cli.AddOption<bool>("Diagnostics", "no_build",
                         "Builder drives its lane but never picks or places (cost/divergence "
                         "bisection)");
-    // SCM's HIP ray-cast backend.
+    // SCM's compiled GPU ray-cast backend (CUDA or HIP).
     //
     // It is not a free speedup, it is a DIFFERENT SET OF BODIES. When it succeeds it
     // replaces the CPU ray-cast loop for that whole step (SCMTerrain.cpp ~1446), and it
@@ -899,7 +915,7 @@ void AddCommandLineOptions(ChCLI& cli) {
     // if the vehicle has bellied out, which is its own bug. Under this flag such a
     // belly-out would sink rather than be supported.
     cli.AddOption<bool>("Simulation", "scm_raycast_gpu",
-                        "Use SCM's HIP GPU ray-cast backend (needs triangle-mesh collision "
+                        "Use SCM's GPU ray-cast backend (needs triangle-mesh collision "
                         "geometry on every body that must feel soil; the M113 chassis hull is "
                         "excluded, so a bellied-out hull would sink)");
     // SCM's contact-force GPU backend is enabled by default in Chrono but only fires on a step
@@ -1212,6 +1228,7 @@ int main(int argc, char* argv[]) {
     }
 #endif
     if (rank == 0) {
+        SynLog() << "SCM storage: single precision, tiled nodes.\n";
         SynLog() << "SCM terrain: " << terrain_length << " x " << terrain_width << " m at "
                  << terrain_scm_delta << " m grid (" << terrain_heightmap_file << "), visualization mesh "
                  << (scm_visualization_mesh ? "ON" : "OFF") << ".\n";
@@ -1219,7 +1236,7 @@ int main(int argc, char* argv[]) {
             SynLog() << "SCM terrain: NOT built on rank 0 (headless: --no_sensor). Robot ranks are "
                         "unaffected; this rank steps no soil.\n";
 #ifdef CHRONO_HAS_SCM_GPU
-        SynLog() << "SCM ray-cast: HIP GPU backend " << (scm_raycast_gpu ? "ENABLED" : "disabled")
+        SynLog() << "SCM ray-cast: GPU backend " << (scm_raycast_gpu ? "ENABLED" : "disabled")
                  << " (--scm_raycast_gpu).\n";
         if (no_scm_gpu)
             SynLog() << "SCM contact force: GPU backend DISABLED (--no_scm_gpu); CPU only.\n";
@@ -1913,6 +1930,7 @@ int main(int argc, char* argv[]) {
         }
 
         perf_accum.AddSystemStep(system);
+        ++perf_scm_rc_steps;
 
         if (rank == 0 && step_number % 1000 == 0 && step_number > 0)
             SynLog() << "time=" << time << "  wall/sim=" << WallSeconds() / time << "\n";
@@ -1954,6 +1972,29 @@ int main(int argc, char* argv[]) {
                      //<< " deformed=" << terrain->GetNumDeformedNodes() << " domains=" << terrain->GetNumActiveDomains()
                      << " rc_ms=" << terrain->GetTimerRayCasting()
                      << " ad_ms=" << terrain->GetTimerActiveDomains() << "\n";
+                // The rest of SCM's own timers for the same (last) step. rc_ms above is only one of
+                // them, and on this site it is not the largest -- without these the section
+                // breakdown attributes all of it to `radv`/`badv` and says nothing about which part
+                // of SCM to attack.
+                perf << "       scmt  rt_ms=" << terrain->GetTimerRayTesting()
+                     << " cp_ms=" << terrain->GetTimerContactPatches()
+                     << " cf_ms=" << terrain->GetTimerContactForces()
+                     << " bd_ms=" << terrain->GetTimerBulldozing()
+                     << " vis_ms=" << terrain->GetTimerVisUpdate() << "\n";
+                // Per-phase split of the GPU ray cast, when that backend is built and running.
+                // Only "kern" is work a hardware ray-tracing backend (Vulkan RT / OptiX) would
+                // replace; "qbld" is the serial walk over active-domain nodes and the copies are
+                // PCIe, both of which stay whatever does the traversal.
+                if (scm_raycast_prof_read) {
+                    double rcp[8] = {};
+                    scm_raycast_prof_read(rcp, 8);
+                    const double inv = 1.0 / std::max(1, perf_scm_rc_steps);
+                    perf << "       scmrc qbld=" << (rcp[3] * inv) << " pack=" << (rcp[4] * inv)
+                         << " kern=" << (rcp[5] * inv) << " read=" << (rcp[6] * inv)
+                         << " absorb=" << (rcp[7] * inv) << " (mean ms/step over " << perf_scm_rc_steps
+                         << " steps)\n";
+                    perf_scm_rc_steps = 0;
+                }
             }
             perf << "       chtim step=" << (perf_accum.sys_step * n) << " coll=" << (perf_accum.sys_coll * n)
                  << " [broad=" << (perf_accum.sys_broad * n) << " narrow=" << (perf_accum.sys_narrow * n)
@@ -1998,7 +2039,7 @@ int main(int argc, char* argv[]) {
         step_number++;
     }
 
-    // What actually ran. SCM's HIP backend declines per step -- silently, by design --
+    // What actually ran. SCM's GPU backend declines per step -- silently, by design --
     // whenever the candidate bodies carry no triangle-mesh collision geometry, so the
     // only honest way to know whether the GPU did any of the ray-casting is this counter.
     // A run that asked for the GPU and reports 0 steps did every ray cast on the CPU.

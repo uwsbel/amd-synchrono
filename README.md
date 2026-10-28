@@ -26,6 +26,18 @@ UW_AMD_DATA_DIR    = ${CMAKE_CURRENT_SOURCE_DIR}/data
 
 ## Build
 
+AMD-UW requires **single-precision SCM storage and tiled nodes**. The Chrono that
+`CHRONO_BUILD_DIR` points to must include the `scm-fp32-and-index-overflow` branch, which
+builds both unconditionally (no CMake options to set). Rebuild Chrono, then this demo:
+
+```bash
+cmake --build ~/mountdir/chrono/build --parallel 4
+```
+
+Without that branch SCM stores doubles in a flat map, and the memory figures below do not
+hold (0.035 with 15 robots runs out of memory on a 62 GB box). Startup prints
+`SCM storage: single precision, tiled nodes`.
+
 ```bash
 source /opt/ros/humble/setup.bash
 cd ~/mountdir/amd-uw
