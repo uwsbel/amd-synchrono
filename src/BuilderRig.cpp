@@ -62,9 +62,12 @@ void AddSquashedChassisVisual(const std::shared_ptr<chrono::ChBody>& chassis_bod
     if (!mesh)
         throw std::runtime_error("Cannot load builder chassis mesh.");
 
+    constexpr double chassis_mesh_half_width = 1.343;
+    constexpr double deck_half_width = 0.88;
     mesh->Transform(
         chrono::VNULL,
-        chrono::ChMatrix33<>(chrono::ChVector3d(1.0, 1.0, chassis_z_scale)));
+        chrono::ChMatrix33<>(
+            chrono::ChVector3d(1.0, deck_half_width / chassis_mesh_half_width, chassis_z_scale)));
 
     auto visual = chrono_types::make_shared<chrono::ChVisualShapeTriangleMesh>();
     visual->SetMesh(mesh);
