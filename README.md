@@ -2,7 +2,7 @@
 
 
 <p align="center">
-<img src="./demo.gif" width="100%" alt="15 rank demo">
+<img src="./hero.webp" width="100%" alt="Twelve collector and builder pairs at work on the lunar site, in one continuous shot">
 </p>
 
 
