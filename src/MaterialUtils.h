@@ -23,6 +23,10 @@ std::shared_ptr<chrono::ChContactMaterial> MakeContactMaterial(chrono::ChContact
 
 std::shared_ptr<chrono::ChVisualMaterial> CreateLunarHapkeMaterial();
 
+std::string TextureFile(const std::string& name);
+
+std::shared_ptr<chrono::ChVisualMaterial> CreateRockHapkeMaterial(float w = 0.45f, float tile_m = 0.5f);
+
 void ApplyMaterialToVisualShapes(std::shared_ptr<chrono::ChBody> body,
                                  std::shared_ptr<chrono::ChVisualMaterial> material);
 

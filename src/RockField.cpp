@@ -107,7 +107,7 @@ std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> AddRockFields(
         amd_uw_data_path + "rocks/curiosity_hulls/rock3_hull.obj",
     };
 
-    auto rock_vis_mat = CreateLunarHapkeMaterial();
+    auto rock_vis_mat = CreateRockHapkeMaterial();
     std::array<std::shared_ptr<chrono::ChTriangleMeshConnected>, 3> rock_visual_meshes;
     std::array<std::shared_ptr<chrono::ChTriangleMeshConnected>, 3> rock_collision_meshes;
     std::array<std::shared_ptr<chrono::ChCollisionShapeTriangleMesh>, 3> rock_ct_shapes;
@@ -222,7 +222,7 @@ std::vector<std::shared_ptr<chrono::ChBodyAuxRef>> AddBuilderPileRocks(
         amd_uw_data_path + "rocks/curiosity_hulls/rock3_hull.obj",
     };
 
-    auto rock_vis_mat = CreateLunarHapkeMaterial();
+    auto rock_vis_mat = CreateRockHapkeMaterial();
     std::array<std::shared_ptr<chrono::ChTriangleMeshConnected>, 3> visual_meshes;
     std::array<std::shared_ptr<chrono::ChTriangleMeshConnected>, 3> collision_meshes;
     std::array<std::shared_ptr<chrono::ChCollisionShapeTriangleMesh>, 3> ct_shapes;

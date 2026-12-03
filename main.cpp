@@ -453,7 +453,7 @@ void AddSpawnRockClumps(ChSystem* system,
         double top = 0.0;     // scaled height, for stacking one layer on the next
         double radius = 0.0;  // scaled horizontal half-extent, for nesting within a layer
     };
-    auto rock_material = CreateLunarHapkeMaterial();
+    auto rock_material = CreateRockHapkeMaterial();
     std::array<std::vector<RockShape>, 3> by_size;
     for (size_t s = 0; s < scales.size(); ++s) {
         for (const auto& file : files) {
@@ -600,7 +600,7 @@ void AddPlacedWallRocks(ChSystem* system,
     // first rock the builder laid landed on top of it.
     const double wall_rock_scale = rock_field_config.mesh_scale;
 
-    auto material = CreateLunarHapkeMaterial();
+    auto material = CreateRockHapkeMaterial();
     const std::array<std::string, 3> files = {
         chrono_data_path + "robot/curiosity/rocks/rock1.obj",
         chrono_data_path + "robot/curiosity/rocks/rock2.obj",

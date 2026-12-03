@@ -144,7 +144,7 @@ void SynRockAgent::InitializeZombie(chrono::ChSystem* system) {
         m_chrono_data_path + "robot/curiosity/rocks/rock3.obj",
     };
 
-    auto rock_vis_mat = CreateLunarHapkeMaterial();
+    auto rock_vis_mat = CreateRockHapkeMaterial();
     std::array<std::shared_ptr<chrono::ChVisualShapeTriangleMesh>, 3> rock_vis_shapes;
     for (size_t i = 0; i < rock_visual_obj_files.size(); i++) {
         auto mesh = LoadRockMesh(rock_visual_obj_files[i], true, m_config.mesh_scale);

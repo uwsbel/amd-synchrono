@@ -1,5 +1,8 @@
 #include "MaterialUtils.h"
 
+#include <cstdlib>
+#include <filesystem>
+
 #include "chrono/assets/ChVisualShapeTriangleMesh.h"
 #include "chrono/core/ChTypes.h"
 #include "chrono/utils/ChConstants.h"
@@ -30,6 +33,25 @@ std::shared_ptr<chrono::ChVisualMaterial> CreateLunarHapkeMaterial() {
                                  23.4f * static_cast<float>(chrono::CH_PI / 180.0));
     material->SetClassID(30000);
     material->SetInstanceID(20000);
+    return material;
+}
+
+std::string TextureFile(const std::string& name) {
+    const std::filesystem::path file = std::filesystem::path(UW_AMD_DATA_DIR) / "textures" / name;
+    return std::filesystem::exists(file) ? file.string() : std::string();
+}
+
+std::shared_ptr<chrono::ChVisualMaterial> CreateRockHapkeMaterial(float w, float tile_m) {
+    auto material = CreateLunarHapkeMaterial();
+    material->SetHapkeParameters(w, 0.23955f, 0.30452f, 1.80238f, 0.07145f, 0.3f,
+                                 28.0f * static_cast<float>(chrono::CH_PI / 180.0));
+    const std::string diffuse = TextureFile("seaside_rock_diff_2k.png");
+    const std::string normal = TextureFile("seaside_rock_nor_gl_2k.exr");
+    if (!diffuse.empty())
+        material->SetKdTexture(diffuse);
+    if (!normal.empty())
+        material->SetNormalMapTexture(normal);
+    material->SetTextureScale(tile_m, tile_m);
     return material;
 }
 
