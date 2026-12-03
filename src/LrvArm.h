@@ -174,6 +174,8 @@ class LrvArm {
     std::array<double, 4> m_place_theta = {0.0, 0.0, 0.0, 0.0};
     double m_start_time = 0.0;
     double m_phase_time = 0.0;
+    double m_now = 0.0;
+    int m_fail_code = 0;
     double m_next_tick = 0.0;
     double m_close_pos = 0.0;
     double m_lift_angle = 0.0;

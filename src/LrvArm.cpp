@@ -554,11 +554,12 @@ void LrvArm::Update(double time) {
     // travelling to the stow pose at that moment -- stopping the slew there would
     // freeze it mid-swing and leave the motors holding a pose they never reached.
     AdvanceJointCommands(time);
+    m_now = time;
 
     if (m_phase == Phase::IDLE || m_phase == Phase::DONE || m_phase == Phase::FAILED)
         return;
 
-    if (time - m_start_time > total_timeout) {
+    if (m_fail_code == 0 && time - m_start_time > total_timeout) {
         FinishFailed(4);
         return;
     }
@@ -867,7 +868,17 @@ void LrvArm::Update(double time) {
     }
 
     if (m_phase == Phase::STOWING && time - m_phase_time > stow_hold_time) {
-        FinishDone();
+        if (m_fail_code != 0) {
+            const int code = m_fail_code;
+            m_fail_code = 0;
+            std::cout << "[LrvArm " + m_log_tag + "] stowed after failure " << code << " t=" << time << "\n";
+            m_phase = Phase::FAILED;
+            m_status.state = 3;
+            m_status.success = false;
+            m_status.error_code = code;
+        } else {
+            FinishDone();
+        }
     }
 }
 
@@ -1140,6 +1151,19 @@ void LrvArm::FinishDone() {
 
 void LrvArm::FinishFailed(int error_code) {
     OpenGripper();
+    const bool arm_out = m_phase == Phase::APPROACH || m_phase == Phase::CLOSING || m_phase == Phase::LIFTING ||
+                         m_phase == Phase::PLACING || m_phase == Phase::OPENING || m_phase == Phase::RELEASING;
+    if (arm_out && m_fail_code == 0) {
+        RemoveRockLock();
+        m_fail_code = error_code;
+        std::cout << "[LrvArm " + m_log_tag + "] failure " << error_code << " in " << GetPhaseName()
+                  << "; stowing before reporting it, t=" << m_now << "\n";
+        CommandJointAngles({m_applied_theta[0], m_applied_theta[1], stow_theta[2], stow_theta[3]});
+        m_phase = Phase::RETRACTING;
+        m_phase_time = m_now;
+        return;
+    }
+    m_fail_code = 0;
     m_phase = Phase::FAILED;
     m_status.state = 3;
     m_status.success = false;
