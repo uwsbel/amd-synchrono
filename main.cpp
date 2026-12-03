@@ -69,6 +69,9 @@
 #include "src/SynAgents.h"
 #include "src/TrackSoilMesh.h"
 #include "src/TrajectoryRecorder.h"
+#ifdef AMD_UW_ENABLE_BATCH_RENDER
+#include "src/BatchRenderView.h"
+#endif
 
 using namespace chrono;
 #ifdef AMD_UW_ENABLE_CHRONO_SENSOR
@@ -962,6 +965,30 @@ void AddCommandLineOptions(ChCLI& cli) {
                                "Terrain heightmap under the data dir; a <stem>.json beside it supplies the height "
                                "range, albedo and detail maps",
                                terrain_heightmap_default);
+    cli.AddOption<std::string>("Render", "renderer", "Rank 0 renderer: batch or sensor (whichever was built)",
+#ifdef AMD_UW_ENABLE_BATCH_RENDER
+                               "batch"
+#else
+                               "sensor"
+#endif
+    );
+    cli.AddOption<double>("Render", "render_rate", "Global view frame rate in sim Hz", "30");
+    cli.AddOption<double>("Render", "render_start", "Sim time of the first global view frame", "0");
+    cli.AddOption<int>("Render", "render_frames", "With --sensor_frame_dir, stop writing after this many (-1: all)",
+                       "-1");
+    cli.AddOption<std::vector<double>>("Render", "camera", "Global camera eye and target: ex,ey,ez,tx,ty,tz",
+                                       "-100,30,30,30,0,5");
+    cli.AddOption<double>("Render", "sun_azimuth", "Sun azimuth in degrees", "135");
+    cli.AddOption<double>("Render", "sun_elevation", "Sun elevation in degrees", "18");
+    cli.AddOption<double>("Render", "exposure", "Global camera exposure compensation in stops", "0");
+    cli.AddOption<int>("Render", "pixel_samples", "Samples per pixel for the global view", "4");
+    cli.AddOption<double>("Render", "ground_tile", "Meters per repeat of the regolith textures", "6");
+    cli.AddOption<double>("Render", "ground_normal", "Regolith detail normal strength (0 disables)", "1");
+    cli.AddOption<double>("Render", "site_albedo", "Use the TerrainGen site albedo map (0 disables)", "1");
+    cli.AddOption<bool>("Render", "no_hex_tiling", "Tile the regolith textures plainly instead of hex tiling");
+    cli.AddOption<bool>("Render", "view_scene",
+                        "Stop the simulation at the first global view frame and keep the viewer open on it");
+    cli.AddOption<bool>("Render", "terrain_lambert", "Shade the ground with UsdPreviewSurface instead of Hapke");
     // Shorten the harvest round trip for testing. The whole collector-to-builder hand-off
     // -- return leg, tangential run-in, dump, freeze, builder pick -- cannot be exercised
     // without a complete harvest cycle, and at the defaults that is about 400 s of SIM per
@@ -1110,6 +1137,17 @@ int main(int argc, char* argv[]) {
         lunar_site.height_min_m = terrain_min_height;
         lunar_site.height_max_m = terrain_max_height;
     }
+    std::string renderer_name = cli.GetAsType<std::string>("renderer");
+#ifndef AMD_UW_ENABLE_BATCH_RENDER
+    if (renderer_name == "batch")
+        renderer_name = "sensor";
+#endif
+#ifndef AMD_UW_ENABLE_CHRONO_SENSOR
+    if (renderer_name == "sensor")
+        renderer_name = "batch";
+#endif
+    const bool use_batch_render = renderer_name == "batch";
+
     if (rank == 0) {
         SynLog() << "Chrono version: " << CHRONO_VERSION << "\n";
         SynLog() << "MPI ranks: " << num_ranks << "\n";
@@ -1155,7 +1193,7 @@ int main(int argc, char* argv[]) {
     // a headless rank would allocate, fill, and never look at. Physics is unaffected: SCM
     // computes soil forces from the height matrix and the active domains, not from the mesh.
     const bool scm_visualization_mesh =
-        draws_zombies || (owns_robot && cli.HasValueInVector<int>("vsg", rank));
+        (draws_zombies && !use_batch_render) || (owns_robot && cli.HasValueInVector<int>("vsg", rank));
 
     ChSystemSMC sensor_system;
     sensor_system.SetCollisionSystemType(ChCollisionSystem::Type::BULLET);
@@ -1747,8 +1785,41 @@ int main(int argc, char* argv[]) {
         recorder->Start(system);
     }
 
+#ifdef AMD_UW_ENABLE_BATCH_RENDER
+    std::unique_ptr<BatchRenderView> batch_view;
+    if (is_sensor_rank && !no_sensor && use_batch_render) {
+        const std::vector<double> cam = cli.GetAsType<std::vector<double>>("camera");
+        BatchRenderSettings render_settings;
+        render_settings.width = global_camera_width;
+        render_settings.height = global_camera_height;
+        render_settings.horizontal_fov = global_camera_fov;
+        if (cam.size() == 6) {
+            render_settings.camera_position = ChVector3d(cam[0], cam[1], cam[2]);
+            render_settings.camera_target = ChVector3d(cam[3], cam[4], cam[5]);
+        }
+        render_settings.frame_rate = cli.GetAsType<double>("render_rate");
+        render_settings.start_time = cli.GetAsType<double>("render_start");
+        render_settings.frame_dir = sensor_frame_dir;
+        render_settings.max_frames = cli.GetAsType<int>("render_frames");
+        render_settings.sun_azimuth_deg = cli.GetAsType<double>("sun_azimuth");
+        render_settings.sun_elevation_deg = cli.GetAsType<double>("sun_elevation");
+        render_settings.exposure = cli.GetAsType<double>("exposure");
+        render_settings.pixel_samples = cli.GetAsType<int>("pixel_samples");
+        render_settings.ground_tile_m = cli.GetAsType<double>("ground_tile");
+        render_settings.ground_normal_strength = float(cli.GetAsType<double>("ground_normal"));
+        render_settings.site_albedo_strength = float(cli.GetAsType<double>("site_albedo"));
+        render_settings.ground_hex_tiling = !cli.CheckOption("no_hex_tiling");
+        render_settings.terrain_hapke = !cli.CheckOption("terrain_lambert");
+        batch_view = std::make_unique<BatchRenderView>(render_settings);
+        batch_view->SetTerrain(lunar_site);
+        if (!sensor_frame_dir.empty())
+            std::cout << "[main] global view frames -> " << sensor_frame_dir << "\n";
+    }
+#endif
+
+#ifdef AMD_UW_ENABLE_CHRONO_SENSOR
     std::shared_ptr<ChSensorManager> sensor_manager;
-    if (is_sensor_rank && !no_sensor) {
+    if (is_sensor_rank && !no_sensor && !use_batch_render) {
         sensor_manager = chrono_types::make_shared<ChSensorManager>(system);
         sensor_manager->scene->AddPointLight({-100, 0, 25}, {5.0f, 5.0f, 5.0f}, 1000);
         sensor_manager->SetVerbose(false);
@@ -1780,6 +1851,7 @@ int main(int argc, char* argv[]) {
         sensor_manager->AddSensor(global_camera);
 
     }
+#endif
 
     // Optional VSG visualization for selected ranks.
     if (owns_robot && cli.HasValueInVector<int>("vsg", rank)) {
@@ -1824,7 +1896,15 @@ int main(int argc, char* argv[]) {
     double next_driveline_log = 0.0;
 
     // Main simulation loop: exchange Synchrono state, update local dynamics, and render if enabled.
-    while (app.IsOk() && syn_manager.IsOk()) {
+    const auto RenderOk = [&]() {
+#ifdef AMD_UW_ENABLE_BATCH_RENDER
+        if (batch_view && !batch_view->IsOk())
+            return false;
+#endif
+        return true;
+    };
+    const bool view_scene = cli.CheckOption("view_scene");
+    while (app.IsOk() && syn_manager.IsOk() && RenderOk()) {
         const double time = system->GetChTime();
         if (time >= end_time)
             break;
@@ -1937,10 +2017,22 @@ int main(int argc, char* argv[]) {
             system->DoStepDynamics(step_size);
         }
 
+#ifdef AMD_UW_ENABLE_CHRONO_SENSOR
         if (sensor_manager) {
             ScopedTimer timer(perf_accum.sensor);
             sensor_manager->Update();
         }
+#endif
+#ifdef AMD_UW_ENABLE_BATCH_RENDER
+        if (batch_view) {
+            ScopedTimer timer(perf_accum.sensor);
+            batch_view->Update(*system, time);
+            if (view_scene && time >= cli.GetAsType<double>("render_start")) {
+                batch_view->Hold(*system);
+                break;
+            }
+        }
+#endif
 
         perf_accum.AddSystemStep(system);
 

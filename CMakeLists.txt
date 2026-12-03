@@ -37,6 +37,8 @@ option(AMD_UW_ENABLE_CUDA "Link the CUDA runtime and driver stubs used by a CUDA
 option(AMD_UW_USE_SOLIDWORKS_IMPORTER "Build the LRV arm from the Chrono SolidWorks Python importer" OFF)
 
 option(AMD_UW_ENABLE_CHRONO_SENSOR "Build rank 0's Chrono::Sensor (OptiX) global camera" ON)
+option(AMD_UW_ENABLE_BATCH_RENDER "Build rank 0's Chrono Batch Render global view and replay_batch_render" OFF)
+
 add_executable(demo_SYN_construction
     main.cpp
     src/BuilderRig.cpp
@@ -247,5 +249,49 @@ if(AMD_UW_ENABLE_ROS2)
         ament_target_dependencies(demo_SYN_construction rclcpp std_msgs)
     else()
         target_link_libraries(demo_SYN_construction rclcpp::rclcpp ${std_msgs_TARGETS})
+    endif()
+endif()
+
+if(AMD_UW_ENABLE_BATCH_RENDER)
+    find_package(chrono_batch_render CONFIG REQUIRED)
+    message(STATUS "Chrono Batch Render: ${chrono_batch_render_DIR} (viewer: ${chrono_batch_render_viewer_FOUND})")
+
+    target_sources(demo_SYN_construction PRIVATE src/BatchRenderView.cpp)
+    target_compile_features(demo_SYN_construction PRIVATE cxx_std_20)
+    target_compile_definitions(demo_SYN_construction PRIVATE AMD_UW_ENABLE_BATCH_RENDER)
+    target_link_libraries(demo_SYN_construction chrono_batch_render::chrono_batch_render)
+
+    add_executable(replay_batch_render
+        src/ReplayMain.cpp
+        src/BatchRenderView.cpp
+        src/LunarSite.cpp
+        src/MaterialUtils.cpp)
+    target_compile_features(replay_batch_render PRIVATE cxx_std_20)
+    target_compile_definitions(replay_batch_render
+        PRIVATE
+            AMD_UW_ENABLE_BATCH_RENDER
+            "CHRONO_DATA_DIR=\"${CHRONO_BUILD_DIR}/data/\""
+            "UW_AMD_DATA_DIR=\"${UW_AMD_DATA_DIR}\"")
+    target_include_directories(replay_batch_render
+        PRIVATE
+            "${CMAKE_CURRENT_SOURCE_DIR}/src"
+            "${CHRONO_ROOT}/src"
+            "${CHRONO_BUILD_DIR}"
+            "${CHRONO_ROOT}/src/chrono/collision/bullet"
+            "${CHRONO_ROOT}/src/chrono_thirdparty/yaml-cpp/include")
+    target_include_directories(replay_batch_render SYSTEM PRIVATE /usr/include/eigen3)
+    target_link_options(replay_batch_render PRIVATE "-Wl,-rpath,${CHRONO_BUILD_DIR}/lib")
+    target_link_libraries(replay_batch_render
+        chrono_batch_render::chrono_batch_render
+        "${CHRONO_BUILD_DIR}/lib/libChrono_vehicle.so"
+        "${CHRONO_BUILD_DIR}/lib/libChrono_core.so"
+        "${AMD_UW_LIBGOMP}"
+        pthread)
+
+    if(chrono_batch_render_viewer_FOUND)
+        foreach(target demo_SYN_construction replay_batch_render)
+            target_link_libraries(${target} chrono_batch_render::viewer)
+            target_compile_definitions(${target} PRIVATE AMD_UW_BATCH_RENDER_VIEWER)
+        endforeach()
     endif()
 endif()
