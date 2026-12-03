@@ -994,11 +994,17 @@ void RobotRig::ApplyTractionGuard(chrono::vehicle::DriverInputs& in, chrono::veh
     // front currently is vs. at rest (weight transfer under accel, bumps, and SCM
     // unloading all drop the front's grip). Open-loop (ratio=1) when no reference.
     const double g = GetSystem()->GetGravitationalAcceleration().Length();
-    double load_ratio = 1.0;
+    const double now = GetSystem()->GetChTime();
+    double raw_ratio = 1.0;
     if (m_front_static_load > 1e-3) {
-        load_ratio = FrontAxleNormalLoad(terrain) / m_front_static_load;
-        load_ratio = std::clamp(load_ratio, 0.0, 1.5);
+        raw_ratio = FrontAxleNormalLoad(terrain) / m_front_static_load;
+        raw_ratio = std::clamp(raw_ratio, 0.0, 1.5);
     }
+    constexpr double load_filter_tau = 0.2;
+    const double dt = std::clamp(now - m_guard_last_time, 0.0, 1.0);
+    m_guard_last_time = now;
+    m_front_load_ratio += (raw_ratio - m_front_load_ratio) * (dt / (load_filter_tau + dt));
+    const double load_ratio = m_front_load_ratio;
     const double a_lat_max = mu * g * load_ratio;
 
     // Lateral acceleration demanded by the commanded steering at the current speed.
@@ -1007,14 +1013,14 @@ void RobotRig::ApplyTractionGuard(chrono::vehicle::DriverInputs& in, chrono::veh
     const double kappa = std::tan(delta) / wheelbase;  // path curvature
     const double a_lat = v * v * std::abs(kappa);
 
-    if (a_lat_max <= 1e-6) {
-        // Front essentially unloaded (e.g. wheelie): no cornering force available.
-        in.m_throttle = 0.0;
-        in.m_braking = std::max(in.m_braking, 0.3);
+    ++m_guard_steps;
+    constexpr double unloaded_ratio = 0.3;
+    if (load_ratio < unloaded_ratio) {
+        ++m_guard_limited_steps;
+        in.m_throttle *= std::clamp(load_ratio / unloaded_ratio, 0.0, 1.0);
         return;
     }
 
-    ++m_guard_steps;
     if (a_lat > a_lat_max) {
         ++m_guard_limited_steps;
         // Over the friction limit: too fast to make this turn. Cut throttle, add brake

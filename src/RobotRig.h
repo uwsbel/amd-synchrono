@@ -261,6 +261,8 @@ class RobotRig {
     chrono::vehicle::DriverInputs m_last_guarded_inputs{0.0, 0.0, 1.0, 0.0};
     mutable long m_guard_steps = 0;
     mutable long m_guard_limited_steps = 0;
+    mutable double m_front_load_ratio = 1.0;
+    mutable double m_guard_last_time = 0.0;
 };
 
 }  // namespace amd_uw
