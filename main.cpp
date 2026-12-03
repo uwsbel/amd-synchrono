@@ -968,6 +968,8 @@ void AddCommandLineOptions(ChCLI& cli) {
                           "Metres from the drop point to the first rock (default 20)", "20.0");
     cli.AddOption<double>("Diagnostics", "rock_distance_step",
                           "Metres between successive rocks on a rank's line (default 30)", "30.0");
+    cli.AddOption<int>("Simulation", "num_robots", "Robots in the site layout (0 = one per robot rank)", "0");
+    cli.AddOption<int>("Simulation", "robot_offset", "Site number of this job's first robot, minus one", "0");
     cli.AddOption<int>("Diagnostics", "rocks_per_rank",
                        "Pin every rank's rock line to this many rocks (0 = the default per-rank 2-6)", "0");
     // GLOBAL rock size. Multiplies every harvest and wall rock; the per-variant
@@ -1038,6 +1040,15 @@ int main(int argc, char* argv[]) {
     // and the zombie pool size, so an override applied later would leave the geometry
     // already computed from the un-overridden count.
     SetRocksPerRankOverride(cli.GetAsType<int>("rocks_per_rank"));
+    const int robot_offset = std::max(0, cli.GetAsType<int>("robot_offset"));
+    const int num_robot_ranks = cli.GetAsType<int>("num_robots") > 0 ? cli.GetAsType<int>("num_robots")
+                                                                       : std::max(0, num_ranks - 1);
+    if (robot_offset + num_ranks - 1 > num_robot_ranks) {
+        if (rank == 0)
+            std::cerr << "--robot_offset " << robot_offset << " with " << num_ranks - 1
+                      << " robot ranks runs past --num_robots " << num_robot_ranks << "\n";
+        return 1;
+    }
     std::string record_dir = cli.GetAsType<std::string>("record_dir");
     const std::string record_root = cli.GetAsType<std::string>("record_root");
     const bool no_record = cli.CheckOption("no_record");
@@ -1113,7 +1124,7 @@ int main(int argc, char* argv[]) {
         // between two processes -- and this is where that disagreement would be visible.
         std::ostringstream counts;
         int total_rocks = 0;
-        for (int i = 0; i < std::max(0, num_ranks - 1); ++i) {
+        for (int i = 0; i < num_robot_ranks; ++i) {
             const int n = RocksPerRank(i, 0);
             total_rocks += n;
             counts << (i ? ", " : "") << "r" << (i + 1) << "=" << n;
@@ -1127,11 +1138,11 @@ int main(int argc, char* argv[]) {
     const double terrain_width = terrain_pixels_y * terrain_resolution_scale;
 
     const bool is_sensor_rank = (rank == 0);
+    const int site_rank = rank > 0 ? rank + robot_offset : 0;
     // Only the sensor rank needs copies of other ranks' bodies, and only when its
     // camera exists. Rank 0 never opens a VSG window (that requires owning a robot).
     const bool draws_zombies = is_sensor_rank && !no_sensor;
     const bool owns_robot = (rank > 0);
-    const int num_robot_ranks = std::max(0, num_ranks - 1);
     // Does anything on this rank put pixels on a screen or in a file: its own VSG window,
     // or rank 0's OptiX camera. The SCM visualization mesh is built only if so -- at
     // terrain_scm_delta over the full patch it is ~13.5 GB of vertex and index arrays that
@@ -1152,8 +1163,8 @@ int main(int argc, char* argv[]) {
     std::vector<std::shared_ptr<ChBodyAuxRef>> builder_pile_rocks;
     ChSystem* system = &sensor_system;
     if (owns_robot) {
-        const int robot_index = rank - 1;
-        robot = std::make_unique<RobotRig>(contact_method, rank, robot_index, num_robot_ranks, tire_step_size,
+        const int robot_index = site_rank - 1;
+        robot = std::make_unique<RobotRig>(contact_method, site_rank, robot_index, num_robot_ranks, tire_step_size,
                                            render_step_size);
         system = robot->GetSystem();
     }
@@ -1308,7 +1319,7 @@ int main(int argc, char* argv[]) {
     // rover, trailer, arms, rocks, builder, track shoes -- is recorded.
     std::unique_ptr<TrajectoryRecorder> recorder;
     if (owns_robot && !record_dir.empty()) {
-        recorder = std::make_unique<TrajectoryRecorder>(record_dir, rank, record_rate_hz, step_size,
+        recorder = std::make_unique<TrajectoryRecorder>(record_dir, site_rank, record_rate_hz, step_size,
                                                         /*write_static=*/rank == 1);
         recorder->ExcludeExisting(system);
     }
@@ -1326,7 +1337,7 @@ int main(int argc, char* argv[]) {
     const int scm_ny = static_cast<int>(std::ceil((terrain_width / 2) / terrain_scm_delta));
     const double scm_delta_actual = terrain_length / (2.0 * scm_nx);
     if (owns_robot && !record_dir.empty() && scm_record_rate_hz > 0.0) {
-        scm_recorder = std::make_unique<ScmRecorder>(record_dir, rank, scm_record_rate_hz,
+        scm_recorder = std::make_unique<ScmRecorder>(record_dir, site_rank, scm_record_rate_hz,
                                                      scm_keyframe_period, terrain.get(), scm_delta_actual,
                                                      scm_nx, scm_ny);
     }
@@ -1714,7 +1725,7 @@ int main(int argc, char* argv[]) {
                                      std::to_string(scm_janosi_shear) + ",\"elastic_K\":" +
                                      std::to_string(scm_elastic_k) + ",\"damping_R\":" +
                                      std::to_string(scm_damping_r) + "}" +
-                                     ",\"deformation_file\":\"rank_" + std::to_string(rank) +
+                                     ",\"deformation_file\":\"rank_" + std::to_string(site_rank) +
                                      "_scm.bin\",\"deformation_rate_hz\":" +
                                      std::to_string(scm_record_rate_hz) + "}");
 
