@@ -496,7 +496,7 @@ class BuilderOrbitController(Node):
 
     def on_state(self, msg: Float64MultiArray) -> None:
         if len(msg.data) != 4:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 "Ignoring vehicle_state; expected [x, y, yaw, speed]."
             )
             return
@@ -669,7 +669,7 @@ class BuilderOrbitController(Node):
         if gap is not None and gap < min_gap:
             if not self.holding_for_ahead:
                 self.holding_for_ahead = True
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f"builder {self.ahead_id} is {gap:.2f} m ahead, inside the {min_gap:.1f} m "
                     f"gap; holding here until it moves on."
                 )
@@ -804,7 +804,7 @@ class BuilderOrbitController(Node):
         off_lane_warn = abs(float(self.get_parameter("radius_warn_m").value))
         if abs(radius_error) > off_lane_warn and not self.reported_off_lane:
             self.reported_off_lane = True
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"{radius_error:+.2f} m off the {radius:.1f} m lane, past the {off_lane_warn:.1f} m "
                 f"reporting band. Working from here anyway; the creep to the next slot is what "
                 f"pulls it back."
@@ -860,7 +860,7 @@ class BuilderOrbitController(Node):
                     self.creep_stalled_s += self.dt
                     if stall_limit > 0.0 and self.creep_stalled_s >= stall_limit:
                         self.creep_gave_up = True
-                        self.get_logger().warn(
+                        self.get_logger().warning(
                             f"creep stalled {arc_error:.2f} m short of station after "
                             f"{stall_limit:.0f} s without progress; braking and holding here. "
                             f"The arm works from this spot or the slot times out."
@@ -885,7 +885,7 @@ class BuilderOrbitController(Node):
             # episode so it is visible in the log rather than only in the trajectory.
             if speed_gate < 0.5 and not self.reported_speed_gate:
                 self.reported_speed_gate = True
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f"creeping at {abs(self.state.speed):.3f} m/s, under the "
                     f"{knee:.2f} m/s knee: steering gated to {speed_gate:.2f} of demand so "
                     f"the hull drives straight instead of pivoting."

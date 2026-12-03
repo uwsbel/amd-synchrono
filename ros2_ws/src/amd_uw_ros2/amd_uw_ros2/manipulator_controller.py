@@ -149,7 +149,7 @@ class ManipulatorController(Node):
 
         if self.active is not None:
             if self.active.target_index != request.target_index:
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f"Ignoring pickup_request for target {request.target_index}; "
                     f"target {self.active.target_index} is already active."
                 )
@@ -168,7 +168,7 @@ class ManipulatorController(Node):
             # the ARM failed; a grab the SOLVER could not even attempt is no
             # different, and if anything is more certain to be hopeless.
             if bool(self.get_parameter("skip_failed_targets").value):
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f"No grab pose for target {request.target_index}; skipping it so the "
                     f"rover can move on (published target_done=true)."
                 )
@@ -210,7 +210,7 @@ class ManipulatorController(Node):
 
     def on_ego_state(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 4:
-            self.get_logger().warn("Ignoring egoState; expected [x, y, yaw, speed, optional z].")
+            self.get_logger().warning("Ignoring egoState; expected [x, y, yaw, speed, optional z].")
             return
         self.ego_state = EgoState(
             x=float(msg.data[0]),
@@ -222,7 +222,7 @@ class ManipulatorController(Node):
 
     def on_arm_base_pose(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 7:
-            self.get_logger().warn("Ignoring arm_base_pose; expected [x, y, z, qw, qx, qy, qz].")
+            self.get_logger().warning("Ignoring arm_base_pose; expected [x, y, z, qw, qx, qy, qz].")
             return
         self.arm_base_pose = ArmBasePose(
             x=float(msg.data[0]),
@@ -236,13 +236,13 @@ class ManipulatorController(Node):
 
     def on_place_target(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 3:
-            self.get_logger().warn("Ignoring place_target; expected [x, y, z].")
+            self.get_logger().warning("Ignoring place_target; expected [x, y, z].")
             return
         self.place_target = (float(msg.data[0]), float(msg.data[1]), float(msg.data[2]))
 
     def on_arm_status(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 5:
-            self.get_logger().warn("Ignoring arm_status; expected [command_seq, state, target_index, success, error_code].")
+            self.get_logger().warning("Ignoring arm_status; expected [command_seq, state, target_index, success, error_code].")
             return
 
         command_seq = int(round(float(msg.data[0])))
@@ -271,12 +271,12 @@ class ManipulatorController(Node):
             self.active_start_time_s = None
             self.active_start_sim_s = None
         elif state == ARM_STATE_FAILED:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"Manipulator failed target {target_index} with error_code={error_code}."
             )
             if bool(self.get_parameter("skip_failed_targets").value):
                 self.publish_target_done(target_index)
-                self.get_logger().warn(f"Skipping failed target {target_index}; published target_done=true.")
+                self.get_logger().warning(f"Skipping failed target {target_index}; published target_done=true.")
             self.active = None
             self.active_start_time_s = None
             self.active_start_sim_s = None
@@ -326,10 +326,10 @@ class ManipulatorController(Node):
         if self.active is None:
             return
         target_index = self.active.target_index
-        self.get_logger().warn(message)
+        self.get_logger().warning(message)
         if bool(self.get_parameter("skip_failed_targets").value):
             self.publish_target_done(target_index)
-            self.get_logger().warn(f"Skipping target {target_index}; published target_done=true.")
+            self.get_logger().warning(f"Skipping target {target_index}; published target_done=true.")
         self.active = None
         self.active_start_time_s = None
         self.active_start_sim_s = None
@@ -427,7 +427,7 @@ class ManipulatorController(Node):
 
     def parse_pickup_request(self, msg: Float64MultiArray) -> Optional[PickupRequest]:
         if len(msg.data) < 3:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 "Ignoring pickup_request; expected [target_index, rock_x_global, rock_y_global, optional rock_z_global]."
             )
             return None
@@ -441,7 +441,7 @@ class ManipulatorController(Node):
 
     def compute_grab_theta(self, request: PickupRequest) -> Optional[Tuple[float, float, float, float]]:
         if self.arm_base_pose is None:
-            self.get_logger().warn("Cannot compute arm IK yet; no arm_base_pose has been received.")
+            self.get_logger().warning("Cannot compute arm IK yet; no arm_base_pose has been received.")
             return None
 
         grab_z_offset = float(self.get_parameter("grab_z_offset_m").value)
@@ -467,7 +467,7 @@ class ManipulatorController(Node):
                 ego_text = (
                     f", ego=({self.ego_state.x:.3f}, {self.ego_state.y:.3f}), base_to_ego={ego_dist:.3f} m"
                 )
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"Python IK failed for target {request.target_index}: {exc}; "
                 f"local_target=({local_target[0]:.3f}, {local_target[1]:.3f}, {local_target[2]:.3f}), "
                 f"rock=({request.rock_x:.3f}, {request.rock_y:.3f})"
@@ -500,7 +500,7 @@ class ManipulatorController(Node):
         try:
             theta = self.ik_solver.inverse_kinematics_solver(local_target, elbow_up=True)
         except ValueError as exc:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"Python place IK failed for target {target_index}: {exc}; "
                 f"place_local=({local_target[0]:.3f}, {local_target[1]:.3f}, {local_target[2]:.3f})"
             )

@@ -408,7 +408,7 @@ class PurePursuitController(Node):
 
     def on_ego_state(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 4:
-            self.get_logger().warn("Ignoring egoState message; expected [x, y, yaw, speed].")
+            self.get_logger().warning("Ignoring egoState message; expected [x, y, yaw, speed].")
             return
 
         self.state = RobotState(
@@ -427,7 +427,7 @@ class PurePursuitController(Node):
 
         if is_xyz:
             if len(msg.data) % 3 != 0:
-                self.get_logger().warn("Ignoring targetPos xyz message; expected [x0, y0, z0, ...].")
+                self.get_logger().warning("Ignoring targetPos xyz message; expected [x0, y0, z0, ...].")
                 return
             targets = [
                 (float(msg.data[i]), float(msg.data[i + 1]), float(msg.data[i + 2]))
@@ -435,7 +435,7 @@ class PurePursuitController(Node):
             ]
         else:
             if len(msg.data) % 2 != 0:
-                self.get_logger().warn("Ignoring targetPos message; expected [x0, y0, x1, y1, ...].")
+                self.get_logger().warning("Ignoring targetPos message; expected [x0, y0, x1, y1, ...].")
                 return
             targets = [
                 (float(msg.data[i]), float(msg.data[i + 1]), 0.0)
@@ -518,7 +518,7 @@ class PurePursuitController(Node):
 
     def on_home_pos(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 2:
-            self.get_logger().warn("Ignoring homePos; expected at least [x, y].")
+            self.get_logger().warning("Ignoring homePos; expected at least [x, y].")
             return
         home = (float(msg.data[0]), float(msg.data[1]))
         if self.home is None or math.hypot(home[0] - self.home[0], home[1] - self.home[1]) > 1e-3:
@@ -903,7 +903,7 @@ class PurePursuitController(Node):
     def drive_home(self) -> None:
         """Drive back to the spawn point, stop there, and report arrival."""
         if self.home is None:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"mission_done but no {self.home_pos_topic} received yet; holding.",
                 once=True,
             )
@@ -956,7 +956,7 @@ class PurePursuitController(Node):
                 err_deg = abs(math.degrees(wrap_to_pi(trailer_yaw - tangent_cw)))
                 reach_why += f", heading {err_deg:.1f} deg off tangent"
             if not (lo <= reach <= hi):
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f"Dropping at {reach_why} from builder {self.builder_id}'s arm base; "
                     f"outside the window, so some rocks may land out of its pickup radius.",
                     once=True,
@@ -1402,7 +1402,7 @@ class PurePursuitController(Node):
                 self._stalled_since = self.now_seconds()
             elif self.now_seconds() - self._stalled_since >= stall_dwell:
                 self._breakaway_active = True
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f"Not moving ({abs(self.state.speed):.4f} m/s) with throttle {throttle:.2f} "
                     f"for {stall_dwell:.1f} s -- tire stiction needs full throttle to break; "
                     f"holding full throttle until {release_speed:.2f} m/s."

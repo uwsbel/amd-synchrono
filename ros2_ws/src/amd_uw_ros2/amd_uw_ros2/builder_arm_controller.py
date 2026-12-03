@@ -148,13 +148,13 @@ class BuilderArmController(Node):
 
     def on_base_pose(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 7:
-            self.get_logger().warn("Ignoring arm_base_pose; expected [x, y, z, qw, qx, qy, qz].")
+            self.get_logger().warning("Ignoring arm_base_pose; expected [x, y, z, qw, qx, qy, qz].")
             return
         self.arm_base_pose = ArmBasePose(*(float(v) for v in msg.data[:7]))
 
     def on_pick_target(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 5:
-            self.get_logger().warn("Ignoring pick_target; expected [ready, index, x, y, z].")
+            self.get_logger().warning("Ignoring pick_target; expected [ready, index, x, y, z].")
             return
         self.pick_target = PickTarget(
             ready=bool(round(float(msg.data[0]))),
@@ -166,13 +166,13 @@ class BuilderArmController(Node):
 
     def on_place_target(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 3:
-            self.get_logger().warn("Ignoring place_target; expected [x, y, z].")
+            self.get_logger().warning("Ignoring place_target; expected [x, y, z].")
             return
         self.place_target = (float(msg.data[0]), float(msg.data[1]), float(msg.data[2]))
 
     def on_status(self, msg: Float64MultiArray) -> None:
         if len(msg.data) < 5:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 "Ignoring arm_status; expected [seq, state, index, success, error_code, sim_time]."
             )
             return
@@ -201,7 +201,7 @@ class BuilderArmController(Node):
             )
             self.clear_active()
         elif state == ARM_STATE_FAILED:
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"slot {slot} failed with error_code={error_code}; the sim skips it and "
                 f"advances the station."
             )
@@ -212,7 +212,7 @@ class BuilderArmController(Node):
     def on_timer(self) -> None:
         if self.command_pub.get_subscription_count() == 0:
             if not self.reported_waiting:
-                self.get_logger().warn(f"Waiting for the simulation subscriber on {self.command_topic}.")
+                self.get_logger().warning(f"Waiting for the simulation subscriber on {self.command_topic}.")
                 self.reported_waiting = True
             return
         self.reported_waiting = False
@@ -313,7 +313,7 @@ class BuilderArmController(Node):
         if sim_timeout > 0.0 and self.sim_time is not None and self.active_start_sim_s is not None:
             elapsed_sim = self.sim_time - self.active_start_sim_s
             if elapsed_sim > sim_timeout:
-                self.get_logger().warn(
+                self.get_logger().warning(
                     f"slot {self.active.slot} timed out after {elapsed_sim:.1f} s of SIM time "
                     f"(limit {sim_timeout:.1f}); giving up on this command."
                 )
@@ -329,7 +329,7 @@ class BuilderArmController(Node):
                 if not self.active.status_seen
                 else f"sim clock stuck at {self.sim_time}"
             )
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"slot {self.active.slot} hit the {wall_timeout:.0f} s WALL backstop ({stalled}). "
                 f"This means the sim is not progressing, not that the arm is slow."
             )
@@ -359,7 +359,7 @@ class BuilderArmController(Node):
         min_reach = float(self.get_parameter("min_reach_m").value)
         max_reach = float(self.get_parameter("max_reach_m").value)
         if not (min_reach <= reach <= max_reach):
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"{label}: local=({local[0]:.3f}, {local[1]:.3f}, {local[2]:.3f}) is "
                 f"{reach:.2f} m from the arm base, outside the {min_reach:.1f}-{max_reach:.1f} m "
                 f"band. Refusing to command it."
@@ -369,7 +369,7 @@ class BuilderArmController(Node):
             theta = self.solver.inverse_kinematics_solver(local, elbow_up=True)
         except ValueError as exc:
             base = self.arm_base_pose
-            self.get_logger().warn(
+            self.get_logger().warning(
                 f"{label}: IK failed: {exc}; local=({local[0]:.3f}, {local[1]:.3f}, "
                 f"{local[2]:.3f}), world=({world[0]:.3f}, {world[1]:.3f}, {world[2]:.3f})"
                 + (f", base=({base.x:.3f}, {base.y:.3f}, {base.z:.3f})" if base else "")
@@ -378,7 +378,7 @@ class BuilderArmController(Node):
         fk = self.solver.forward_kinematics(theta)
         error = math.sqrt(sum((float(fk[i]) - local[i]) ** 2 for i in range(3)))
         if error > float(self.get_parameter("ik_tolerance_m").value):
-            self.get_logger().warn(f"{label}: IK residual {error:.4f} m; refusing to command it.")
+            self.get_logger().warning(f"{label}: IK residual {error:.4f} m; refusing to command it.")
             return None
         return tuple(float(v) for v in theta[:4])
 
