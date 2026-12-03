@@ -42,10 +42,12 @@
 #include "chrono_vehicle/tracked_vehicle/ChTrackedVehicle.h"
 #include "chrono_vehicle/wheeled_vehicle/ChWheeledVehicleVisualSystemVSG.h"
 
+#ifdef AMD_UW_ENABLE_CHRONO_SENSOR
 #include "chrono_sensor/ChSensorManager.h"
 #include "chrono_sensor/filters/ChFilterSave.h"
 #include "chrono_sensor/filters/ChFilterVisualize.h"
 #include "chrono_sensor/sensors/ChCameraSensor.h"
+#endif
 
 #include "chrono_synchrono/SynChronoManager.h"
 #include "chrono_synchrono/agent/SynEnvironmentAgent.h"
@@ -69,7 +71,9 @@
 #include "src/TrajectoryRecorder.h"
 
 using namespace chrono;
+#ifdef AMD_UW_ENABLE_CHRONO_SENSOR
 using namespace chrono::sensor;
+#endif
 using namespace chrono::synchrono;
 using namespace chrono::vehicle;
 using namespace amd_uw;
@@ -1199,7 +1203,7 @@ int main(int argc, char* argv[]) {
             mesh->AddMaterial(CreateLunarHapkeMaterial());
         }
     }
-#ifdef CHRONO_HAS_SCM_GPU
+#if defined(CHRONO_HAS_SCM_GPU) && defined(AMD_UW_SCM_GPU_HIP_API)
     // Chrono defaults this ON; we gate it on the flag so a run states which ray-cast path
     // it used instead of inheriting one. See --scm_raycast_gpu.
     if (needs_terrain) {
@@ -1208,6 +1212,14 @@ int main(int argc, char* argv[]) {
         scm_gpu::Config gpu_cfg = terrain->GetScmGpuConfig();
         gpu_cfg.min_hits = static_cast<std::size_t>(std::max(1, scm_gpu_min_hits));
         terrain->SetScmGpuConfig(gpu_cfg);
+    }
+#elif defined(CHRONO_HAS_SCM_GPU)
+    if (needs_terrain) {
+        terrain->SetRayCastBackend(scm_raycast_gpu ? SCMTerrain::Backend::GPU : SCMTerrain::Backend::CPU);
+        terrain->SetContactForceBackend(SCMTerrain::Backend::AUTO);
+        SCMTerrain::GpuSettings gpu_settings = terrain->GetGpuSettings();
+        gpu_settings.min_hits = static_cast<std::size_t>(std::max(1, scm_gpu_min_hits));
+        terrain->SetGpuSettings(gpu_settings);
     }
 #endif
     if (rank == 0) {

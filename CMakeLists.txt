@@ -36,6 +36,7 @@ option(AMD_UW_ENABLE_ROS2 "Enable ROS2 command/state bridge" ON)
 option(AMD_UW_ENABLE_CUDA "Link the CUDA runtime and driver stubs used by a CUDA/OptiX Chrono::Sensor" ON)
 option(AMD_UW_USE_SOLIDWORKS_IMPORTER "Build the LRV arm from the Chrono SolidWorks Python importer" OFF)
 
+option(AMD_UW_ENABLE_CHRONO_SENSOR "Build rank 0's Chrono::Sensor (OptiX) global camera" ON)
 add_executable(demo_SYN_construction
     main.cpp
     src/BuilderRig.cpp
@@ -68,22 +69,44 @@ if(AMD_UW_ENABLE_ROS2)
     message(STATUS "ROS2 bridge enabled")
 endif()
 
+if(AMD_UW_ENABLE_CHRONO_SENSOR)
+    target_compile_definitions(demo_SYN_construction
+        PRIVATE
+            AMD_UW_ENABLE_CHRONO_SENSOR
+            CHRONO_USE_CUDA
+            CH_API_COMPILE_SENSOR
+            THRUST_DEVICE_SYSTEM=THRUST_DEVICE_SYSTEM_CUDA
+            THRUST_HOST_SYSTEM=THRUST_HOST_SYSTEM_CPP
+            USE_SENSOR_GLFW)
+    target_include_directories(demo_SYN_construction PRIVATE "${OPTIX_INCLUDE_DIR}")
+endif()
+
 target_compile_definitions(demo_SYN_construction
     PRIVATE
-        CHRONO_USE_CUDA
-        CH_API_COMPILE_SENSOR
         CH_IGNORE_DEPRECATED
-        THRUST_DEVICE_SYSTEM=THRUST_DEVICE_SYSTEM_CUDA
-        THRUST_HOST_SYSTEM=THRUST_HOST_SYSTEM_CPP
         VSG_SHARED_LIBRARY
         VSGXCHANGE_SHARED_LIBRARY
         VSGIMGUI_SHARED_LIBRARY
-        USE_SENSOR_GLFW
         _ENABLE_EXTENDED_ALIGNED_STORAGE
         "CHRONO_DATA_DIR=\"${CHRONO_BUILD_DIR}/data/\""
         "CHRONO_VEHICLE_DATA_DIR=\"${CHRONO_BUILD_DIR}/bin/data/vehicle/\""
         "UW_AMD_DATA_DIR=\"${UW_AMD_DATA_DIR}\""
         "UW_AMD_VEHICLE_DATA_DIR=\"${UW_AMD_VEHICLE_DATA_DIR}\"")
+
+set(AMD_UW_SCM_HEADER "${CHRONO_ROOT}/src/chrono_vehicle/terrain/SCMTerrain.h")
+if(EXISTS "${AMD_UW_SCM_HEADER}")
+    file(READ "${AMD_UW_SCM_HEADER}" AMD_UW_SCM_HEADER_TEXT)
+    string(FIND "${AMD_UW_SCM_HEADER_TEXT}" "EnableRaycastGpuHip" AMD_UW_SCM_HIP_AT)
+    if(NOT AMD_UW_SCM_HIP_AT EQUAL -1)
+        target_compile_definitions(demo_SYN_construction PRIVATE AMD_UW_SCM_GPU_HIP_API)
+    endif()
+endif()
+
+include(CheckCXXCompilerFlag)
+check_cxx_compiler_flag(-Wno-template-body AMD_UW_HAS_WNO_TEMPLATE_BODY)
+if(AMD_UW_HAS_WNO_TEMPLATE_BODY)
+    target_compile_options(demo_SYN_construction PRIVATE -Wno-template-body)
+endif()
 
 if(AMD_UW_USE_SOLIDWORKS_IMPORTER)
     target_compile_definitions(demo_SYN_construction
@@ -103,8 +126,7 @@ target_include_directories(demo_SYN_construction
         "${CHRONO_ROOT}/src/chrono/collision/bullet"
         "${CHRONO_ROOT}/src/chrono_thirdparty/HACDv2"
         "${CHRONO_ROOT}/src/chrono_thirdparty/yaml-cpp/include"
-        "${CHRONO_ROOT}/src/chrono_thirdparty/flatbuffers/include"
-        "${OPTIX_INCLUDE_DIR}")
+        "${CHRONO_ROOT}/src/chrono_thirdparty/flatbuffers/include")
 
 # libgomp for whichever GCC actually compiles this, not a pinned version directory: the
 # container ships 11 and 13, and Chrono itself is built with 13.
@@ -144,6 +166,33 @@ target_link_options(demo_SYN_construction
         "-Wl,-rpath,${CHRONO_BUILD_DIR}/lib:${CHRONO_PACKAGE_DIR}/vsg/lib:/usr/lib/x86_64-linux-gnu/openmpi/lib::::"
         "-Wl,-rpath-link,${CHRONO_PACKAGE_DIR}/vsg/lib")
 
+set(AMD_UW_SENSOR_LIBS "")
+if(AMD_UW_ENABLE_CHRONO_SENSOR)
+    set(AMD_UW_SENSOR_LIBS
+        "${CHRONO_BUILD_DIR}/lib/libChrono_sensor.so"
+        /usr/lib/x86_64-linux-gnu/libGLEW.so
+        /usr/lib/x86_64-linux-gnu/libglfw.so.3.3
+        /usr/lib/x86_64-linux-gnu/libGLX.so
+        /usr/lib/x86_64-linux-gnu/libOpenGL.so)
+endif()
+function(amd_uw_existing out)
+    set(found "")
+    foreach(lib IN LISTS ARGN)
+        if(EXISTS "${lib}")
+            list(APPEND found "${lib}")
+        endif()
+    endforeach()
+    set(${out} "${found}" PARENT_SCOPE)
+endfunction()
+amd_uw_existing(AMD_UW_OPTIONAL_CHRONO_LIBS_A
+    "${CHRONO_BUILD_DIR}/lib/libChrono_fsisph_vsg.so"
+    "${CHRONO_BUILD_DIR}/lib/libChrono_vehicle_irrlicht.so")
+amd_uw_existing(AMD_UW_OPTIONAL_CHRONO_LIBS_B "${CHRONO_BUILD_DIR}/lib/libChrono_fsisph.so")
+amd_uw_existing(AMD_UW_OPTIONAL_CHRONO_LIBS_C "${CHRONO_BUILD_DIR}/lib/libChrono_fsi.so")
+amd_uw_existing(AMD_UW_OPTIONAL_CHRONO_LIBS_D "${CHRONO_BUILD_DIR}/lib/libChrono_irrlicht.so")
+amd_uw_existing(AMD_UW_IRRLICHT_LIB /usr/lib/x86_64-linux-gnu/libIrrlicht.so)
+amd_uw_existing(AMD_UW_MPI_CXX_LIB /usr/lib/x86_64-linux-gnu/openmpi/lib/libmpi_cxx.so)
+
 target_link_libraries(demo_SYN_construction
         # SolidWorks importer only: libChrono_parsers.so statically embeds and
         # globally re-exports its own tinyxml2. FastDDS (the ROS2 rmw) links the
@@ -162,15 +211,10 @@ target_link_libraries(demo_SYN_construction
         "${CHRONO_BUILD_DIR}/lib/libChronoModels_vehicle.so"
         "${CHRONO_BUILD_DIR}/lib/libChronoModels_robot.so"
         "${CHRONO_BUILD_DIR}/lib/libChrono_vehicle_vsg.so"
-        "${CHRONO_BUILD_DIR}/lib/libChrono_fsisph_vsg.so"
-        "${CHRONO_BUILD_DIR}/lib/libChrono_sensor.so"
-        /usr/lib/x86_64-linux-gnu/libGLEW.so
-        /usr/lib/x86_64-linux-gnu/libglfw.so.3.3
-        /usr/lib/x86_64-linux-gnu/libGLX.so
-        /usr/lib/x86_64-linux-gnu/libOpenGL.so
-        "${CHRONO_BUILD_DIR}/lib/libChrono_vehicle_irrlicht.so"
+        ${AMD_UW_SENSOR_LIBS}
+        ${AMD_UW_OPTIONAL_CHRONO_LIBS_A}
         "${CHRONO_BUILD_DIR}/lib/libChrono_vehicle.so"
-        "${CHRONO_BUILD_DIR}/lib/libChrono_fsisph.so"
+        ${AMD_UW_OPTIONAL_CHRONO_LIBS_B}
         "$<$<BOOL:${AMD_UW_ENABLE_CUDA}>:/usr/local/cuda/lib64/libcudart_static.a>"
         dl
         /usr/lib/x86_64-linux-gnu/librt.a
@@ -178,9 +222,9 @@ target_link_libraries(demo_SYN_construction
         "$<$<BOOL:${AMD_UW_ENABLE_CUDA}>:/usr/local/cuda/targets/x86_64-linux/lib/stubs/libcuda.so>"
         "$<$<BOOL:${AMD_UW_ENABLE_CUDA}>:/usr/local/cuda/targets/x86_64-linux/lib/stubs/libcublas.so>"
         "$<$<BOOL:${AMD_UW_ENABLE_CUDA}>:/usr/local/cuda/targets/x86_64-linux/lib/stubs/libcusparse.so>"
-        "${CHRONO_BUILD_DIR}/lib/libChrono_fsi.so"
+        ${AMD_UW_OPTIONAL_CHRONO_LIBS_C}
         "${CHRONO_BUILD_DIR}/lib/libChrono_vsg.so"
-        "${CHRONO_BUILD_DIR}/lib/libChrono_irrlicht.so"
+        ${AMD_UW_OPTIONAL_CHRONO_LIBS_D}
         "${CHRONO_BUILD_DIR}/lib/libChrono_core.so"
         "${AMD_UW_LIBGOMP}"
         /usr/lib/x86_64-linux-gnu/libpthread.a
@@ -190,8 +234,8 @@ target_link_libraries(demo_SYN_construction
         "${CHRONO_PACKAGE_DIR}/vsg/lib/libvsgImGui.so.0.7.0"
         "${CHRONO_PACKAGE_DIR}/vsg/lib/libvsg.so.1.1.15"
         /usr/lib/x86_64-linux-gnu/libvulkan.so
-        /usr/lib/x86_64-linux-gnu/libIrrlicht.so
-        /usr/lib/x86_64-linux-gnu/openmpi/lib/libmpi_cxx.so
+        ${AMD_UW_IRRLICHT_LIB}
+        ${AMD_UW_MPI_CXX_LIB}
         /usr/lib/x86_64-linux-gnu/openmpi/lib/libmpi.so)
 
 if(AMD_UW_USE_SOLIDWORKS_IMPORTER)
@@ -199,7 +243,7 @@ if(AMD_UW_USE_SOLIDWORKS_IMPORTER)
 endif()
 
 if(AMD_UW_ENABLE_ROS2)
-    if(ament_cmake_FOUND)
+    if(ament_cmake_FOUND AND COMMAND ament_target_dependencies)
         ament_target_dependencies(demo_SYN_construction rclcpp std_msgs)
     else()
         target_link_libraries(demo_SYN_construction rclcpp::rclcpp ${std_msgs_TARGETS})
