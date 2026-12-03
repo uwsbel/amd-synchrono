@@ -22,6 +22,7 @@
 #include "chrono/ChConfig.h"
 #include "chrono/assets/ChVisualShapeBox.h"
 #include "chrono/assets/ChVisualShapeTriangleMesh.h"
+#include "chrono/geometry/ChTriangleMeshConnected.h"
 #include "chrono/core/ChRealtimeStep.h"
 #include "chrono/core/ChDataPath.h"
 #include "chrono/core/ChTypes.h"
@@ -60,6 +61,7 @@
 #include "src/MaterialUtils.h"
 #include "src/RockField.h"
 #include "src/ScmRecorder.h"
+#include "src/LunarSite.h"
 #include "src/RobotLayout.h"
 #include "src/RobotRig.h"
 #include "src/SynAgents.h"
@@ -117,10 +119,10 @@ const double terrain_pixels_y = 256.0;
 // Must be 16-bit PNG, not BMP: 8 bits quantizes this 50 m range into 0.196 m steps, which
 // would terrace the flat pad into 20 cm stairs. Set to "terrain/terrain2.bmp" for the
 // ungraded site.
-const std::string terrain_heightmap_file = "terrain/terrain2_graded.png";
+const char* const terrain_heightmap_default = "terrain/lunar_site.png";
 const double terrain_height_offset = 0.0;
-const double terrain_min_height = -25.0;
-const double terrain_max_height = 25.0;
+double terrain_min_height = -25.0;
+double terrain_max_height = 25.0;
 const double terrain_height_probe_clearance = 10.0;
 
 // SCM grid spacing over the whole 1024 x 1024 m patch. Read the cost before changing it.
@@ -321,13 +323,50 @@ void AddOrbitVisualRing(ChSystem* system,
                         double height_probe_z,
                         const ChColor& color,
                         const std::string& name) {
-    constexpr int segments = 180;
     constexpr double width = 0.12;
-    constexpr double thickness = 0.04;
-    constexpr double surface_offset = 0.08;
-    const double segment_angle = CH_2PI / static_cast<double>(segments);
-    const double segment_length =
-        2.0 * radius * std::sin(0.5 * segment_angle) * 1.02;
+    constexpr double sample_spacing = 0.2;
+    constexpr double surface_offset = 0.03;
+    constexpr int across = 3;
+    const int along = std::max(64, static_cast<int>(std::ceil(CH_2PI * radius / sample_spacing)));
+
+    auto mesh = chrono_types::make_shared<ChTriangleMeshConnected>();
+    auto& verts = mesh->GetCoordsVertices();
+    auto& faces = mesh->GetIndicesVertices();
+    verts.reserve(size_t(along) * across);
+    for (int i = 0; i < along; ++i) {
+        const double angle = CH_2PI * i / along;
+        const ChVector3d radial(std::cos(angle), std::sin(angle), 0.0);
+        for (int j = 0; j < across; ++j) {
+            const double r = radius + width * (double(j) / (across - 1) - 0.5);
+            const double x = center_x + r * radial.x();
+            const double y = center_y + r * radial.y();
+            const double z = terrain.GetHeight(ChVector3d(x, y, height_probe_z)) + surface_offset;
+            verts.emplace_back(x, y, z);
+        }
+    }
+    for (int i = 0; i < along; ++i) {
+        const int a = i * across;
+        const int b = ((i + 1) % along) * across;
+        for (int j = 0; j + 1 < across; ++j) {
+            faces.emplace_back(a + j, a + j + 1, b + j + 1);
+            faces.emplace_back(a + j, b + j + 1, b + j);
+        }
+    }
+    auto& normals = mesh->GetCoordsNormals();
+    normals.assign(verts.size(), ChVector3d(0, 0, 0));
+    for (const auto& f : faces) {
+        const ChVector3d n = Vcross(verts[f[1]] - verts[f[0]], verts[f[2]] - verts[f[0]]);
+        normals[f[0]] += n;
+        normals[f[1]] += n;
+        normals[f[2]] += n;
+    }
+    for (auto& n : normals)
+        n.Normalize();
+    mesh->GetIndicesNormals() = faces;
+
+    auto shape = chrono_types::make_shared<ChVisualShapeTriangleMesh>();
+    shape->SetMesh(mesh);
+    shape->SetColor(color);
 
     auto ring = chrono_types::make_shared<ChBody>();
     // Radius is appended rather than baked into the caller's literal: the previous
@@ -335,24 +374,7 @@ void AddOrbitVisualRing(ChSystem* system,
     ring->SetName(name + "_" + std::to_string(std::lround(radius)) + "m");
     ring->SetFixed(true);
     ring->EnableCollision(false);
-
-    for (int segment = 0; segment < segments; ++segment) {
-        const double angle = (segment + 0.5) * segment_angle;
-        const double x = center_x + radius * std::cos(angle);
-        const double y = center_y + radius * std::sin(angle);
-        const double z =
-            terrain.GetHeight(ChVector3d(x, y, height_probe_z)) +
-            surface_offset;
-        auto shape = chrono_types::make_shared<ChVisualShapeBox>(
-            segment_length, width, thickness);
-        shape->SetColor(color);
-        ring->AddVisualShape(
-            shape,
-            ChFramed(
-                ChVector3d(x, y, z),
-                QuatFromAngleZ(angle + 0.5 * CH_PI)));
-    }
-
+    ring->AddVisualShape(shape);
     system->AddBody(ring);
 }
 
@@ -927,6 +949,10 @@ void AddCommandLineOptions(ChCLI& cli) {
     // bodies, so the two can legitimately differ.
     cli.AddOption<std::string>("Diagnostics", "sensor_frame_dir",
                                "Save global-camera frames as PNG to this directory instead of opening a window", "");
+    cli.AddOption<std::string>("Simulation", "heightmap",
+                               "Terrain heightmap under the data dir; a <stem>.json beside it supplies the height "
+                               "range, albedo and detail maps",
+                               terrain_heightmap_default);
     // Shorten the harvest round trip for testing. The whole collector-to-builder hand-off
     // -- return leg, tangential run-in, dump, freeze, builder pick -- cannot be exercised
     // without a complete harvest cycle, and at the defaults that is about 400 s of SIM per
@@ -1054,6 +1080,15 @@ int main(int argc, char* argv[]) {
     SetChronoDataPath(vehicle_data_path);
     SetVehicleDataPath(vehicle_data_path);
 
+    const std::string terrain_heightmap_file = cli.GetAsType<std::string>("heightmap");
+    LunarSiteDesc lunar_site;
+    if (LoadLunarSiteDesc(amd_uw_data_path + terrain_heightmap_file, lunar_site)) {
+        terrain_min_height = lunar_site.height_min_m;
+        terrain_max_height = lunar_site.height_max_m;
+    } else {
+        lunar_site.height_min_m = terrain_min_height;
+        lunar_site.height_max_m = terrain_max_height;
+    }
     if (rank == 0) {
         SynLog() << "Chrono version: " << CHRONO_VERSION << "\n";
         SynLog() << "MPI ranks: " << num_ranks << "\n";
@@ -1244,6 +1279,10 @@ int main(int argc, char* argv[]) {
     }
 
     auto rock_mat = MakeContactMaterial(contact_method, 0.9f, 0.0f);
+
+    if (!lunar_site.boulders.empty())
+        AddSiteBoulders(system, lunar_site.boulders, rank == 0 ? nullptr : rock_mat);
+
     VsgAppWrapper app;
 
     // Pose capture, on the physics ranks only. Rank 0 holds zombies -- copies driven by

@@ -1,0 +1,18 @@
+{
+  "source": "terrain2_graded.png",
+  "size_m": 1024.0,
+  "pixels": 4097,
+  "pixel_size_m": 0.25,
+  "height_min_m": -16.0,
+  "height_max_m": 14.0,
+  "albedo_pixels": 2049,
+  "albedo_scale": 0.25,
+  "albedo_mean": 0.11991894990205765,
+  "pad_radius_m": 62.0,
+  "detail_radius_m": 80.0,
+  "pad_detail": 0.5,
+  "boulder_models": 3227,
+  "model_radius_m": 300.0,
+  "seed": 17,
+  "terraingen": "TerrainGen 0.4.0 (a0c669a7bef8-dirty, 2026-11-13T21:40:44Z)"
+}

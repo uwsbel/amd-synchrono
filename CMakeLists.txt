@@ -40,6 +40,7 @@ add_executable(demo_SYN_construction
     main.cpp
     src/BuilderRig.cpp
     src/LrvArm.cpp
+    src/LunarSite.cpp
     src/MaterialUtils.cpp
     src/RobotRig.cpp
     src/RockField.cpp
