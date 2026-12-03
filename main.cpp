@@ -94,6 +94,7 @@ double settle_time = 1.0;
 double motion_log_rate = 0.0;
 // Sim-time period of the rank-local performance probe (0 disables it).
 double perf_log_period = 0.0;
+double driveline_log_period = 0.0;
 // Pose-capture rate for --record_dir. 60 Hz because the output is meant to be re-rendered
 // as animation; anything below the target frame rate has to be interpolated, and rocks
 // tipping out of a bed do not interpolate well.
@@ -902,6 +903,10 @@ void AddCommandLineOptions(ChCLI& cli) {
     cli.AddOption<double>("Diagnostics", "motion_log_rate",
                           "Rank-local chassis and tire-force log rate in Hz (0 disables logging)",
                           std::to_string(motion_log_rate));
+    cli.AddOption<double>("Diagnostics", "driveline_log",
+                          "Sim-time period (s) of the rover driveline log: gear, engine speed and torque, "
+                          "applied throttle/brake, wheel spin and spindle torque (0 disables it)",
+                          std::to_string(driveline_log_period));
     cli.AddOption<double>("Diagnostics", "perf_log",
                           "Sim-time period (s) of the per-rank instantaneous cost breakdown (0 disables it)",
                           std::to_string(perf_log_period));
@@ -1021,6 +1026,7 @@ int main(int argc, char* argv[]) {
     settle_time = cli.GetAsType<double>("settle_time");
     motion_log_rate = cli.GetAsType<double>("motion_log_rate");
     perf_log_period = cli.GetAsType<double>("perf_log");
+    driveline_log_period = cli.GetAsType<double>("driveline_log");
     BuilderRig::Options builder_options;
     builder_options.with_arm = !cli.CheckOption("builder_no_arm");
     const bool no_builder = cli.CheckOption("no_builder");
@@ -1815,6 +1821,7 @@ int main(int argc, char* argv[]) {
     double perf_window_start_wall = 0.0;
     double perf_window_start_sim = 0.0;
     double next_perf_log = perf_log_period;
+    double next_driveline_log = 0.0;
 
     // Main simulation loop: exchange Synchrono state, update local dynamics, and render if enabled.
     while (app.IsOk() && syn_manager.IsOk()) {
@@ -1939,6 +1946,41 @@ int main(int argc, char* argv[]) {
 
         if (rank == 0 && step_number % 1000 == 0 && step_number > 0)
             SynLog() << "time=" << time << "  wall/sim=" << WallSeconds() / time << "\n";
+
+        if (driveline_log_period > 0 && robot && time >= next_driveline_log) {
+            next_driveline_log = time + driveline_log_period;
+            auto* vehicle = robot->GetVehicle();
+            const DriverInputs& raw = robot->GetRawDriverInputs();
+            const DriverInputs& applied = robot->GetGuardedDriverInputs();
+            std::ostringstream line;
+            line.setf(std::ios::fixed);
+            line.precision(3);
+            line << "[driveline] rank=" << site_rank << " t=" << time << " speed=" << robot->GetSpeed()
+                 << " cmd_thr=" << raw.m_throttle << " cmd_brk=" << raw.m_braking << " thr=" << applied.m_throttle
+                 << " brk=" << applied.m_braking << " str=" << applied.m_steering;
+            if (auto powertrain = vehicle->GetPowertrainAssembly()) {
+                line << " gear=" << powertrain->GetTransmission()->GetCurrentGear()
+                     << " rpm=" << powertrain->GetEngine()->GetMotorSpeed() * 60.0 / CH_2PI
+                     << " eng_torque=" << powertrain->GetEngine()->GetOutputMotorshaftTorque();
+            }
+            line << " omega=";
+            int axle_index = 0;
+            std::ostringstream torques;
+            torques.setf(std::ios::fixed);
+            torques.precision(1);
+            for (const auto& axle : vehicle->GetAxles()) {
+                for (const auto& wheel : axle->GetWheels()) {
+                    line << wheel->GetState().omega << ",";
+                }
+                if (auto driveline = vehicle->GetDriveline()) {
+                    torques << driveline->GetSpindleTorque(axle_index, VehicleSide::LEFT) << ","
+                            << driveline->GetSpindleTorque(axle_index, VehicleSide::RIGHT) << ",";
+                }
+                ++axle_index;
+            }
+            line << " spindle_torque=" << torques.str() << "\n";
+            std::cout << line.str() << std::flush;
+        }
 
         // Per-rank cost breakdown for the window just closed: which loop section,
         // which system, and what the builder was being asked to do at the time.
