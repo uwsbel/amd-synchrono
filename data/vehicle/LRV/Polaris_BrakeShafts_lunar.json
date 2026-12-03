@@ -1,0 +1,9 @@
+{
+  "Name":                       "Polaris Shafts Brake (lunar-scaled torque)",
+  "Type":                       "Brake",
+  "Template":                   "BrakeShafts",
+
+  "Comment":                    "1/5 of the Earth brake (2000 Nm), like Polaris_EngineSimpleMap_lunar.json. At 1.62 m/s^2 a wheel carries ~325 N and slides at ~100-150 Nm, so the Earth brake locked all four wheels in the regolith at 13% pedal and the rover skidded for a second on every downhill pickup approach. At 400 Nm light braking stays under the grip limit and full brake still stops it.",
+  "Shaft Inertia":              0.4,
+  "Maximum Torque":             400
+}

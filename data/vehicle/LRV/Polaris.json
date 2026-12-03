@@ -14,8 +14,8 @@
       "Steering Index": 0,
       "Left Wheel Input File": "LRV/Polaris_Wheel.json",
       "Right Wheel Input File": "LRV/Polaris_Wheel.json",
-      "Left Brake Input File": "LRV/Polaris_BrakeShafts.json",
-      "Right Brake Input File": "LRV/Polaris_BrakeShafts.json"
+      "Left Brake Input File": "LRV/Polaris_BrakeShafts_lunar.json",
+      "Right Brake Input File": "LRV/Polaris_BrakeShafts_lunar.json"
     },
 
     {
@@ -23,8 +23,8 @@
       "Suspension Location": [ -0.75, 0.0, 0.0 ],
       "Left Wheel Input File": "LRV/Polaris_Wheel.json",
       "Right Wheel Input File": "LRV/Polaris_Wheel.json",
-      "Left Brake Input File": "LRV/Polaris_BrakeShafts.json",
-      "Right Brake Input File": "LRV/Polaris_BrakeShafts.json"
+      "Left Brake Input File": "LRV/Polaris_BrakeShafts_lunar.json",
+      "Right Brake Input File": "LRV/Polaris_BrakeShafts_lunar.json"
     }
   ],
 
